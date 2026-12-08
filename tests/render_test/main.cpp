@@ -360,6 +360,88 @@ int main (int argc, char** argv)
                                + juce::String (natural->second, 0) + " vs " + juce::String (forced->second, 0) + " cents)");
     }
 
+    // ---- 6. A long note must stay even: no clicks, no pitch drift -----------
+    {
+        std::printf ("test 6: long note\n");
+        proc.setInternalTempo (100.0);
+
+        std::vector<dmt::PhraseNote> notes;
+        notes.push_back (makeNote (30, 0.0, 4.0, 55, "divine moments of truth"));
+        proc.part.replaceAll (std::move (notes));
+        proc.renderer.setMode (dmt::SpeechMode::fit);
+        proc.renderer.setForcePitch (true);
+        proc.renderer.ensureAllRendered();
+
+        if (auto clip = proc.renderer.renderNow (proc.part.getNotes().front()))
+        {
+            writeWav (outDir.getChildFile ("05_long_note.wav"), clip->buffer);
+
+            const auto* d = clip->buffer.getReadPointer (0);
+            const int n = clip->buffer.getNumSamples();
+
+            float maxDelta = 0.0f;
+            for (int i = 1; i < n; ++i)
+                maxDelta = juce::jmax (maxDelta, std::abs (d[i] - d[i - 1]));
+
+            const auto track = dmt::analysePitch (clip->buffer, clip->sampleRate);
+            const double target = 196.0;
+            double worstCents = 0.0;
+
+            for (double t : { 0.4, 1.2, 2.0 })
+            {
+                const float hz = track.at ((int) (t * clip->sampleRate));
+                if (hz > 0.0f)
+                    worstCents = juce::jmax (worstCents, std::abs (1200.0 * std::log2 (hz / target)));
+            }
+
+            std::printf ("  length %.2fs, max sample step %.3f, worst pitch %.0f cents\n",
+                         n / clip->sampleRate, maxDelta, worstCents);
+
+            results.check (n / clip->sampleRate > 2.2 && n / clip->sampleRate < 2.6,
+                           "long note is 4 beats at 100 BPM");
+            results.check (maxDelta < 0.6f, "no clicks in the long note");
+            results.check (worstCents < 60.0, "long note holds the pitch");
+        }
+        else
+        {
+            results.check (false, "long note rendered");
+        }
+
+        // A part of long notes only, at two tempos, to hear how even they are.
+        auto renderLong = [&] (double bpm, const juce::String& fileName)
+        {
+            std::vector<dmt::PhraseNote> part;
+            part.push_back (makeNote (41, 0.0, 2.0, 48, "divine moments"));
+            part.push_back (makeNote (42, 2.0, 2.0, 55, "nothing is something"));
+            part.push_back (makeNote (43, 4.0, 2.0, 60, "dmt is the key"));
+            part.push_back (makeNote (44, 6.0, 2.0, 55, "forever and ever"));
+
+            proc.part.replaceAll (std::move (part));
+            proc.setInternalTempo (bpm);
+            proc.renderer.setMode (dmt::SpeechMode::fit);
+            proc.renderer.setForcePitch (true);
+            proc.renderer.ensureAllRendered();
+
+            const double seconds = 8.0 * 60.0 / bpm + 1.0;
+            juce::AudioBuffer<float> out (2, (int) (seconds * kSampleRate));
+            out.clear();
+            proc.setInternalPosition (0.0);
+            renderSeconds (proc, seconds, out, 0);
+
+            writeWav (outDir.getChildFile (fileName), out);
+
+            float peak = 0.0f;
+            for (int ch = 0; ch < 2; ++ch)
+                peak = juce::jmax (peak, out.getMagnitude (ch, 0, out.getNumSamples()));
+            results.check (peak > 0.05f, fileName + " peak " + juce::String (peak, 3));
+        };
+
+        renderLong (100.0, "06_long_notes_100.wav");
+        renderLong (70.0, "07_long_notes_70.wav");
+
+        proc.setInternalTempo (120.0);
+    }
+
     proc.setInternalTransport (false);
 
     std::printf ("\n%d check(s) failed. Files in %s\n", results.failed, outDir.getFullPathName().toRawUTF8());

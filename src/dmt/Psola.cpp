@@ -101,7 +101,22 @@ void retuneToPitch (const juce::AudioBuffer<float>& in,
     }
     period.swap (smooth);
 
-    // Pitch marks: follow the local period and snap to the nearest peak.
+    // Pitch marks: follow the local period and snap to the nearest peak of a
+    // lightly smoothed signal, so the search locks onto the fundamental instead
+    // of one of the harmonics.
+    const int smoothingSpan = juce::jmax (2, (int) (sampleRate / 1500.0));
+    std::vector<float> fundamental ((size_t) n, 0.0f);
+    {
+        float running = 0.0f;
+        for (int i = 0; i < n; ++i)
+        {
+            running += x[i];
+            if (i >= smoothingSpan)
+                running -= x[i - smoothingSpan];
+            fundamental[(size_t) i] = running / (float) smoothingSpan;
+        }
+    }
+
     std::vector<int> marks;
     marks.reserve ((size_t) (n / 64 + 8));
 
@@ -122,9 +137,7 @@ void retuneToPitch (const juce::AudioBuffer<float>& in,
         float bestValue = -1.0e9f;
         for (int i = from; i <= to; ++i)
         {
-            // Signed peak, not |x|: marks must keep the same polarity, otherwise
-            // successive grains cancel and the pitch drops an octave.
-            const float v = x[i];
+            const float v = fundamental[(size_t) i];
             if (v > bestValue)
             {
                 bestValue = v;
@@ -191,7 +204,12 @@ void retuneToPitch (const juce::AudioBuffer<float>& in,
     auto* dst = out.getWritePointer (0);
 
     for (int i = 0; i < outLen; ++i)
-        dst[i] = windowSum[(size_t) i] > 1.0e-3f ? acc[i] / windowSum[(size_t) i] : acc[i];
+    {
+        // Hann at 50% overlap sums to 1.0; the floor keeps the faded edges from
+        // being boosted into clicks.
+        const float w = juce::jmax (0.25f, windowSum[(size_t) i]);
+        dst[i] = acc[i] / w;
+    }
 }
 
 } // namespace dmt

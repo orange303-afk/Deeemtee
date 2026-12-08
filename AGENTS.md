@@ -25,8 +25,9 @@ JUCE лежит в `external/JUCE` (8.0.15, мелкий клон, в git не �
 
 - `PartModel` — ноты и undo на message thread, снапшоты `PartSnapshot` неизменяемы.
 - `RenderManager` — воркер, кэш клипов, публикация плана, синхронный рендер для offline.
-  Force note: TTS → trim → resample → `analysePitch` → `retuneToPitch` (высота + длина
-  за один проход, WSOLA не используется). Natural: resample → WSOLA.
+  Force note: TTS → trim → psola. Перед PSOLA голос замедляется через SAPI rate,
+  если нота длинная (иначе остаётся большой коэффициент растяжения), и обрезается,
+  если нота короче ~0.7 от натуральной фразы. Natural: resample → WSOLA.
 - `PitchTracker` — f0 по автокорреляции на децимированном сигнале (8 кГц).
 - `Psola` — TD-PSOLA: шаг гранул задаёт высоту, отдельная карта времени — длину,
   поэтому Fit и точная нота делаются за один проход. Метки пиков ищутся по знаковому
