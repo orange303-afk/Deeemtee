@@ -199,6 +199,12 @@ std::shared_ptr<const Clip> RenderManager::build (const PhraseNote& note, juce::
     }
 
     auto clip = std::make_shared<Clip>();
+
+    // Voices differ wildly in level (Cellos vs Bad News); give every phrase the
+    // same peak so the mix and the note velocity behave predictably.
+    if (const float peak = finalMono.getMagnitude (0, 0, finalMono.getNumSamples()); peak > 1.0e-4f)
+        finalMono.applyGain (juce::jmin (4.0f, 0.55f / peak));
+
     audio::monoToStereo (finalMono, clip->buffer);
 
     if (clip->buffer.getNumSamples() < 8)

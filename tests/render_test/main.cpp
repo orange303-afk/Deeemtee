@@ -233,7 +233,7 @@ int main (int argc, char** argv)
 
         std::vector<dmt::VoiceInfo> demoVoices;
         for (auto& v : voices)
-            if (v.name == "Zarvox" || v.name == "Trinoids" || v.name == "Fred")
+            if (v.name == "BadNews" || v.name == "GoodNews" || v.name == "Cellos")
                 demoVoices.push_back (v);
 
         if (demoVoices.empty())

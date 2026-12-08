@@ -63,10 +63,12 @@ namespace
             const auto voices = sapi->listVoices();
             if (! voices.empty())
             {
-                // Prefer the classic MacinTalk voices: Zarvox is the one that
-                // matches the reference sound; Trinoids and Fred are next.
+                // Prefer the MacinTalk "singing" voices - Bad News, Good News and
+                // Cellos are the ones used for the Shpongle-style parts.
                 int best = -1;
-                const juce::StringArray preferred { "Zarvox", "Trinoids", "Fred", "Cellos", "PipeOrgan" };
+                const juce::StringArray preferred { "BadNews", "GoodNews", "Cellos",
+                                                    "PipeOrgan", "Bells", "Bubbles",
+                                                    "Trinoids", "Zarvox" };
 
                 for (const auto& want : preferred)
                 {
