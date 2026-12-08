@@ -1,0 +1,7 @@
+build/
+external/JUCE/
+demos/
+test-out/
+*.user
+*.suo
+.vs/

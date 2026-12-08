@@ -1,0 +1,37 @@
+# Deeemtee — заметки для агентов
+
+## Сборка
+
+```powershell
+cmake -S . -B build -G "Visual Studio 18 2026" -A x64
+cmake --build build --config Release --target Deeemtee_VST3 Deeemtee_Standalone dmt_render_test
+```
+
+JUCE лежит в `external/JUCE` (8.0.15, мелкий клон, в git не коммитится).
+Тест: `build\dmt_render_test_artefacts\Release\dmt_render_test.exe demos`.
+
+## Правила, которые нельзя нарушать
+
+- `processBlock` не аллоцирует, не блокирует, не зовёт TTS. Всё, что нужно аудиопотоку,
+  лежит в `PlaybackPlan`, который публикуется атомарно.
+- Старые планы удалять только на message thread (`RenderManager::collectGarbage`).
+- SAPI: любые вызовы (`Speak`, перечисление токенов) сериализованы `engineLock`,
+  иначе падение 0xC0000409 при одновременном рендере из воркера и офлайн-экспорта.
+- Длину WAV в памяти брать из `IStream::Stat`, а не из `GlobalSize`.
+- Тишину обрезать **до** транспонирования и растяжения.
+- Текст на ноте, который рисуется в paint, — только ASCII или `juce::String::fromUTF8`.
+
+## Где что
+
+- `PartModel` — ноты и undo на message thread, снапшоты `PartSnapshot` неизменяемы.
+- `RenderManager` — воркер, кэш клипов, публикация плана, синхронный рендер для offline.
+- `SpeechEngine` — интерфейс; `SapiEngine` (Windows), `ToneEngine` (заглушка).
+- `DeeemteeProcessor::processBlock` — планировщик по ppq + микширование.
+- `PianoRoll` — сетка, ноты, редактирование текста.
+
+## Известные особенности
+
+- Окно standalone на DPI 125% корректно; скриншоты снимать через
+  `tools/capture-window.ps1` (он делает процесс DPI-aware).
+- Демо-партия грузится только в Standalone и только если партия пуста.
+- Голоса MacinTalk в апстриме не опубликованы, продукт не должен на них полагаться.
