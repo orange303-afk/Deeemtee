@@ -206,11 +206,26 @@ int main (int argc, char** argv)
         const double seconds = 20.0;
 
         const auto voices = proc.getVoices();
-        for (size_t v = 0; v < voices.size(); ++v)
+
+        std::vector<dmt::VoiceInfo> demoVoices;
+        for (auto& v : voices)
+            if (v.name == "Zarvox" || v.name == "Trinoids" || v.name == "Fred")
+                demoVoices.push_back (v);
+
+        if (demoVoices.empty())
         {
-            std::printf ("  voice %d\n", (int) v);
-            proc.setVoiceId (voices[v].id);
-            std::printf ("  voice %d set\n", (int) v);
+            for (auto& v : voices)
+            {
+                if ((int) demoVoices.size() >= 2)
+                    break;
+                demoVoices.push_back (v);
+            }
+        }
+
+        for (size_t v = 0; v < demoVoices.size(); ++v)
+        {
+            std::printf ("  voice %d: %s\n", (int) v, demoVoices[v].name.toRawUTF8());
+            proc.setVoiceId (demoVoices[v].id);
 
             for (int mode = 0; mode < 2; ++mode)
             {
@@ -226,7 +241,11 @@ int main (int argc, char** argv)
                 renderSeconds (proc, seconds, out, 0);
                 std::printf ("  mode %d: processed\n", mode);
 
-                const auto file = outDir.getChildFile ("03_demo_" + juce::String ((int) v)
+                auto tag = demoVoices[v].name.retainCharacters ("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+                if (tag.isEmpty())
+                    tag = juce::String ((int) v);
+
+                const auto file = outDir.getChildFile ("03_demo_" + tag
                                                        + (mode == 0 ? "_speech.wav" : "_fit.wav"));
                 writeWav (file, out);
 

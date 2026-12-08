@@ -81,20 +81,50 @@ namespace
             const auto voices = sapi->listVoices();
             if (! voices.empty())
             {
-                size_t best = 0;
-                for (size_t i = 0; i < voices.size(); ++i)
-                    if (voices[i].language == "409")
-                    {
-                        best = i;
-                        break;
-                    }
+                // Prefer the classic MacinTalk voices: Zarvox is the one that
+                // matches the reference sound; Trinoids and Fred are next.
+                int best = -1;
+                const juce::StringArray preferred { "Zarvox", "Trinoids", "Fred", "Cellos", "PipeOrgan" };
 
-                sapi->setVoice (voices[best].id);
+                for (const auto& want : preferred)
+                {
+                    for (int i = 0; i < (int) voices.size() && best < 0; ++i)
+                        if (voices[(size_t) i].name.equalsIgnoreCase (want))
+                            best = i;
+                }
+
+                if (best < 0)
+                    for (int i = 0; i < (int) voices.size(); ++i)
+                        if (voices[(size_t) i].id.containsIgnoreCase ("WinTalker"))
+                            best = i;
+
+                if (best < 0)
+                    for (int i = 0; i < (int) voices.size(); ++i)
+                        if (voices[(size_t) i].language == "409")
+                            best = i;
+
+                sapi->setVoice (voices[(size_t) juce::jmax (0, best)].id);
                 return sapi;
             }
         }
 
         return std::make_unique<ToneEngine>();
+    }
+}
+
+namespace
+{
+    /** Gentle soft knee above 0.9 so overlapping phrases cannot hard-clip. */
+    inline float softClip (float x) noexcept
+    {
+        constexpr float threshold = 0.9f;
+        constexpr float range = 1.0f - threshold;
+
+        if (x > threshold)
+            return threshold + range * std::tanh ((x - threshold) / range);
+        if (x < -threshold)
+            return -threshold - range * std::tanh ((-x - threshold) / range);
+        return x;
     }
 }
 
@@ -499,6 +529,13 @@ void DeeemteeProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
                   voices.end());
 
     outputGain.applyGain (buffer, numSamples);
+
+    for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+    {
+        auto* d = buffer.getWritePointer (ch);
+        for (int i = 0; i < numSamples; ++i)
+            d[i] = softClip (d[i]);
+    }
 }
 
 void DeeemteeProcessor::getStateInformation (juce::MemoryBlock& destData)
