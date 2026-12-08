@@ -385,22 +385,27 @@ int main (int argc, char** argv)
 
             const auto track = dmt::analysePitch (clip->buffer, clip->sampleRate);
             const double target = 196.0;
-            double worstCents = 0.0;
 
-            for (double t : { 0.4, 1.2, 2.0 })
+            std::vector<double> deviations;
+            for (int i = 0; i < track.getNumFrames(); ++i)
             {
-                const float hz = track.at ((int) (t * clip->sampleRate));
-                if (hz > 0.0f)
-                    worstCents = juce::jmax (worstCents, std::abs (1200.0 * std::log2 (hz / target)));
+                const double t = i * track.hopSeconds;
+                if (t < 0.2 || t > 2.2 || track.voiced[(size_t) i] == 0)
+                    continue;
+                deviations.push_back (std::abs (1200.0 * std::log2 ((double) track.f0[(size_t) i] / target)));
             }
 
-            std::printf ("  length %.2fs, max sample step %.3f, worst pitch %.0f cents\n",
-                         n / clip->sampleRate, maxDelta, worstCents);
+            std::sort (deviations.begin(), deviations.end());
+            const double medianCents = deviations.empty() ? 9999.0 : deviations[deviations.size() / 2];
+            const double worstCents = deviations.empty() ? 9999.0 : deviations[(size_t) ((double) deviations.size() * 0.9)];
+
+            std::printf ("  length %.2fs, max sample step %.3f, pitch median %.0f cents, p90 %.0f cents\n",
+                         n / clip->sampleRate, maxDelta, medianCents, worstCents);
 
             results.check (n / clip->sampleRate > 2.2 && n / clip->sampleRate < 2.6,
                            "long note is 4 beats at 100 BPM");
             results.check (maxDelta < 0.6f, "no clicks in the long note");
-            results.check (worstCents < 60.0, "long note holds the pitch");
+            results.check (medianCents < 30.0 && worstCents < 90.0, "long note holds the pitch");
         }
         else
         {
@@ -438,6 +443,26 @@ int main (int argc, char** argv)
 
         renderLong (100.0, "06_long_notes_100.wav");
         renderLong (70.0, "07_long_notes_70.wav");
+
+        // Consonant-heavy phrase on a long note: the consonants must stay crisp.
+        {
+            std::vector<dmt::PhraseNote> part;
+            part.push_back (makeNote (51, 0.0, 4.0, 55, "sister susie sits on thistles"));
+            part.push_back (makeNote (52, 4.0, 4.0, 60, "six slick sticks, strict tricks"));
+
+            proc.part.replaceAll (std::move (part));
+            proc.setInternalTempo (100.0);
+            proc.renderer.setMode (dmt::SpeechMode::fit);
+            proc.renderer.setForcePitch (true);
+            proc.renderer.ensureAllRendered();
+
+            juce::AudioBuffer<float> out (2, (int) (6.0 * kSampleRate));
+            out.clear();
+            proc.setInternalPosition (0.0);
+            renderSeconds (proc, 6.0, out, 0);
+            writeWav (outDir.getChildFile ("08_consonants.wav"), out);
+            results.check (out.getMagnitude (0, 0, out.getNumSamples()) > 0.05f, "consonant demo renders");
+        }
 
         proc.setInternalTempo (120.0);
     }

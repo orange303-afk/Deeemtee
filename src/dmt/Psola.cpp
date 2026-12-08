@@ -168,36 +168,61 @@ void retuneToPitch (const juce::AudioBuffer<float>& in,
         const int sourcePos = juce::jlimit (0, n - 1, (int) std::lround ((double) outPos * timeRatio));
         const float sourcePeriod = period[(size_t) sourcePos];
 
-        int step = 256;
-        int windowLength = 512;
-        int center = sourcePos;
-
         if (sourcePeriod > 1.0f)
         {
-            step = targetPeriod;
-            windowLength = (int) std::lround (2.0 * juce::jmax (sourcePeriod, (float) targetPeriod));
+            const int step = targetPeriod;
+            const int windowLength = (int) std::lround (2.0 * juce::jmax (sourcePeriod, (float) targetPeriod));
+            const int half = juce::jmax (4, windowLength / 2);
+            int center = sourcePos;
 
             const int mark = nearestMark (marks, sourcePos, sourcePeriod);
             if (mark >= 0)
                 center = mark;
+
+            for (int i = -half; i <= half; ++i)
+            {
+                const int src = center + i;
+                const int dst = outPos + i;
+
+                if (src < 0 || src >= n || dst < 0 || dst >= outLen)
+                    continue;
+
+                const float w = hann (i, windowLength);
+                acc[dst] += x[src] * w;
+                windowSum[(size_t) dst] += w;
+            }
+
+            outPos += step;
         }
-
-        const int half = juce::jmax (4, windowLength / 2);
-
-        for (int i = -half; i <= half; ++i)
+        else
         {
-            const int src = center + i;
-            const int dst = outPos + i;
+            // Consonants have no pitch: resample the grain instead of copying it,
+            // otherwise overlapping windows comb-filter the noise into a buzz.
+            constexpr int step = 256;
+            constexpr int windowLength = 512;
+            const int half = windowLength / 2;
+            const double sourceSpan = (double) windowLength * timeRatio;
 
-            if (src < 0 || src >= n || dst < 0 || dst >= outLen)
-                continue;
+            for (int i = -half; i <= half; ++i)
+            {
+                const int dst = outPos + i;
+                if (dst < 0 || dst >= outLen)
+                    continue;
 
-            const float w = hann (i, windowLength);
-            acc[dst] += x[src] * w;
-            windowSum[(size_t) dst] += w;
+                const double t = ((double) i + (double) half) / (double) windowLength;
+                const double sp = (double) sourcePos - sourceSpan * 0.5 + t * sourceSpan;
+                const int i0 = juce::jlimit (0, n - 1, (int) sp);
+                const int i1 = juce::jmin (n - 1, i0 + 1);
+                const float frac = (float) (sp - (double) i0);
+                const float sample = juce::jmap (frac, x[i0], x[i1]);
+
+                const float w = hann (i, windowLength);
+                acc[dst] += sample * w;
+                windowSum[(size_t) dst] += w;
+            }
+
+            outPos += step;
         }
-
-        outPos += step;
     }
 
     out.setSize (1, outLen, false, true, true);
