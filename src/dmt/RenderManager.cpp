@@ -1,5 +1,7 @@
 #include "RenderManager.h"
 #include "AudioTools.h"
+#include "PitchTracker.h"
+#include "Psola.h"
 
 #include <cmath>
 
@@ -54,6 +56,19 @@ void RenderManager::setMode (SpeechMode newMode)
         const juce::ScopedLock sl (lock);
         if (mode == newMode) return;
         mode = newMode;
+    }
+    prune();
+    publish();
+    trigger();
+}
+
+void RenderManager::setForcePitch (bool shouldForce)
+{
+    {
+        const juce::ScopedLock sl (lock);
+        if (forcePitch == shouldForce)
+            return;
+        forcePitch = shouldForce;
     }
     prune();
     publish();
@@ -138,7 +153,8 @@ juce::String RenderManager::makeKey (const PhraseNote& note) const
 {
     const double semis = noteToSemitones (note.midiNote);
     juce::String key;
-    key << note.id << '|' << voice << '|' << ratePercent << '|' << juce::String (semis, 3);
+    key << note.id << '|' << voice << '|' << ratePercent << '|' << juce::String (semis, 3)
+        << (forcePitch ? "|p" : "|n");
 
     if (mode == SpeechMode::fit)
         key << "|f" << juce::String (note.lengthBeats * 60.0 / juce::jmax (20.0, tempo), 4);
@@ -180,22 +196,48 @@ std::shared_ptr<const Clip> RenderManager::build (const PhraseNote& note, juce::
     // processing so the phrase really starts and ends where it is spoken.
     audio::trimSilence (speech.buffer, 0.002f, speech.sampleRate);
 
+    bool force = false;
+    {
+        const juce::ScopedLock sl (lock);
+        force = forcePitch;
+    }
+
     const double pitchRatio = std::pow (2.0, noteToSemitones (note.midiNote) / 12.0);
-    const double speed = pitchRatio * (speech.sampleRate / sr); // in samples per output sample
+    const double speed = (force ? 1.0 : pitchRatio) * (speech.sampleRate / sr);
     const int resampledLength = juce::jmax (1, (int) std::llround ((double) speech.buffer.getNumSamples() / speed));
 
     juce::AudioBuffer<float> shifted;
     audio::resample (speech.buffer, speed, shifted, resampledLength);
 
+    // Duration first, pitch second: PSOLA sets both, so in Force note mode it
+    // replaces the separate time stretcher entirely.
     juce::AudioBuffer<float> finalMono;
-    if (m == SpeechMode::fit)
+
+    if (force)
     {
-        const int target = juce::jmax (16, (int) std::llround (note.lengthBeats * 60.0 / juce::jmax (20.0, bpm) * sr));
-        audio::timeStretch (shifted, target, finalMono);
+        const auto track = analysePitch (shifted, sr);
+        if (track.medianF0 > 0.0f)
+        {
+            const int targetLength = m == SpeechMode::fit
+                ? juce::jmax (16, (int) std::llround (note.lengthBeats * 60.0 / juce::jmax (20.0, bpm) * sr))
+                : shifted.getNumSamples();
+
+            const double targetHz = 440.0 * std::pow (2.0, (note.midiNote - 69) / 12.0);
+            retuneToPitch (shifted, track, targetHz, targetLength, sr, finalMono);
+        }
     }
-    else
+
+    if (finalMono.getNumSamples() == 0)
     {
-        finalMono.makeCopyOf (shifted);
+        if (m == SpeechMode::fit)
+        {
+            const int target = juce::jmax (16, (int) std::llround (note.lengthBeats * 60.0 / juce::jmax (20.0, bpm) * sr));
+            audio::timeStretch (shifted, target, finalMono);
+        }
+        else
+        {
+            finalMono.makeCopyOf (shifted);
+        }
     }
 
     auto clip = std::make_shared<Clip>();

@@ -33,14 +33,14 @@ private:
     PianoRoll pianoRoll;
 
     juce::Label title, subtitle;
-    juce::ComboBox voiceBox, modeBox;
+    juce::ComboBox voiceBox, modeBox, tuneBox;
     juce::Slider rateSlider, gainSlider;
     juce::Label rateLabel, gainLabel;
     juce::TextButton demoButton { "Demo part" };
     juce::TextButton clearButton { "Clear" };
     juce::Label statusLabel;
 
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> modeAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> modeAttachment, tuneAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> rateAttachment, gainAttachment;
 
     juce::String lastStatus;

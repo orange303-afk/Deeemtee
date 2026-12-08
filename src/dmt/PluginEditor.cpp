@@ -45,6 +45,12 @@ DeeemteeEditor::DeeemteeEditor (DeeemteeProcessor& p)
     modeAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (
         processor.apvts, "mode", modeBox);
 
+    tuneBox.addItemList ({ "Natural melody", "Force note" }, 1);
+    tuneBox.setTooltip ("Force note: the phrase is resynthesised on the note pitch");
+    addAndMakeVisible (tuneBox);
+    tuneAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (
+        processor.apvts, "tune", tuneBox);
+
     rateSlider.setSliderStyle (juce::Slider::LinearHorizontal);
     rateSlider.setTextBoxStyle (juce::Slider::TextBoxRight, false, 54, 18);
     rateSlider.setTooltip ("Speaking rate");
@@ -205,12 +211,13 @@ void DeeemteeEditor::resized()
 
     header.removeFromLeft (4);
 
-    const int modeW = 84, rateW = 112, gainW = 104, demoW = 86, clearW = 54;
-    const int fixed = modeW + rateW + gainW + 4 + demoW + clearW;
-    const int voiceW = juce::jlimit (120, 300, header.getWidth() - fixed);
+    const int modeW = 84, tuneW = 118, rateW = 112, gainW = 104, demoW = 86, clearW = 54;
+    const int fixed = modeW + tuneW + rateW + gainW + 4 + demoW + clearW;
+    const int voiceW = juce::jlimit (110, 300, header.getWidth() - fixed);
 
     voiceBox.setBounds (header.removeFromLeft (voiceW).reduced (4, 14));
     modeBox.setBounds (header.removeFromLeft (modeW).reduced (4, 14));
+    tuneBox.setBounds (header.removeFromLeft (tuneW).reduced (4, 14));
 
     auto rateArea = header.removeFromLeft (rateW).reduced (4, 4);
     rateLabel.setBounds (rateArea.removeFromTop (12));

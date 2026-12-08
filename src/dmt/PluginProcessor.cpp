@@ -14,6 +14,10 @@ namespace
             juce::ParameterID { "mode", 1 }, "Mode",
             juce::StringArray { "Speech", "Fit" }, 1));
 
+        params.push_back (std::make_unique<juce::AudioParameterChoice> (
+            juce::ParameterID { "tune", 1 }, "Tune",
+            juce::StringArray { "Natural", "Note" }, 1));
+
         params.push_back (std::make_unique<juce::AudioParameterFloat> (
             juce::ParameterID { "rate", 1 }, "Rate",
             juce::NormalisableRange<float> (-50.0f, 50.0f, 1.0f), 0.0f));
@@ -129,12 +133,14 @@ DeeemteeProcessor::DeeemteeProcessor()
     };
 
     apvts.addParameterListener ("mode", this);
+    apvts.addParameterListener ("tune", this);
     apvts.addParameterListener ("rate", this);
     apvts.addParameterListener ("gain", this);
 
     gainParam = dynamic_cast<juce::AudioParameterFloat*> (apvts.getParameter ("gain"));
 
     renderer.setMode ((SpeechMode) juce::roundToInt (apvts.getRawParameterValue ("mode")->load()));
+    renderer.setForcePitch (apvts.getRawParameterValue ("tune")->load() > 0.5f);
     renderer.setRatePercent (juce::roundToInt (apvts.getRawParameterValue ("rate")->load()));
 
     startTimer (200);
@@ -144,6 +150,7 @@ DeeemteeProcessor::~DeeemteeProcessor()
 {
     stopTimer();
     apvts.removeParameterListener ("mode", this);
+    apvts.removeParameterListener ("tune", this);
     apvts.removeParameterListener ("rate", this);
     apvts.removeParameterListener ("gain", this);
     part.onChanged = nullptr;
@@ -216,6 +223,8 @@ void DeeemteeProcessor::parameterChanged (const juce::String& id, float value)
 {
     if (id == "mode")
         renderer.setMode ((SpeechMode) juce::roundToInt (value));
+    else if (id == "tune")
+        renderer.setForcePitch (value > 0.5f);
     else if (id == "rate")
         renderer.setRatePercent (juce::roundToInt (value));
 }

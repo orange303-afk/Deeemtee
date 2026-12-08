@@ -53,6 +53,7 @@ public:
     void setSampleRate (double newSampleRate);
     void setTempo (double bpm);
     void setMode (SpeechMode newMode);
+    void setForcePitch (bool shouldForce);
     void setRatePercent (int percent);
     void setVoice (const juce::String& voiceId);
     void setPart (PartPtr newPart);
@@ -95,6 +96,7 @@ private:
     double sampleRate = 44100.0;
     double tempo = 120.0;
     SpeechMode mode = SpeechMode::speech;
+    bool forcePitch = true;
     int ratePercent = 0;
     juce::String voice;
 

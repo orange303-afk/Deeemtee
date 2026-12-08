@@ -1,4 +1,4 @@
-// Headless checks for the speech sequencer: timing, phrase rendering, loops.
+﻿// Headless checks for the speech sequencer: timing, phrase rendering, loops.
 // Usage: dmt_render_test [outputDirectory]
 
 #include "dmt/PluginProcessor.h"
@@ -6,9 +6,13 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_events/juce_events.h>
 #include "dmt/AudioTools.h"
+#include "dmt/PitchTracker.h"
+#include "dmt/Psola.h"
+#include <algorithm>
 
 #include <cmath>
 #include <cstdio>
+#include <optional>
 #include <vector>
 
 namespace
@@ -177,6 +181,23 @@ int main (int argc, char** argv)
                     lastNZ = i;
             std::printf ("test 3: wsola 24000 -> %d, last non-zero %d\n",
                          stretched.getNumSamples(), lastNZ);
+
+            // Same stretch ratio as a short Fit note, on a tone of the note pitch.
+            juce::AudioBuffer<float> tone (1, 38640);
+            for (int i = 0; i < tone.getNumSamples(); ++i)
+                tone.getWritePointer (0)[i] = std::sin (2.0 * juce::MathConstants<double>::pi * 311.0 * i / kSampleRate)
+                                            + 0.4f * std::sin (2.0 * juce::MathConstants<double>::pi * 622.0 * i / kSampleRate);
+            juce::AudioBuffer<float> squashed;
+            dmt::audio::timeStretch (tone, 14400, squashed);
+
+            int crossings = 0;
+            const auto* d = squashed.getReadPointer (0);
+            for (int i = 1; i < squashed.getNumSamples(); ++i)
+                if ((d[i - 1] < 0.0f) != (d[i] < 0.0f))
+                    ++crossings;
+            const double hz = 0.5 * crossings / (squashed.getNumSamples() / kSampleRate);
+            std::printf ("test 3: wsola 38640 -> 14400 keeps %.1f Hz (expected 311)\n", hz);
+            results.check (std::abs (hz - 311.0) < 20.0, "WSOLA keeps pitch under compression");
         }
 
         juce::AudioBuffer<float> out (2, (int) (3.0 * kSampleRate));
@@ -262,6 +283,81 @@ int main (int argc, char** argv)
             renderDemo (demoVoices.front().id, dmt::SpeechMode::fit, 80.0, "04_demo_slow80_fit.wav");
 
         proc.setInternalTempo (120.0);
+    }
+
+    // ---- 5. Force-note tuning: the voice must sit on the note, not on its own melody
+    {
+        std::printf ("test 5: force-note tuning\n");
+        std::vector<dmt::PhraseNote> notes;
+        notes.push_back (makeNote (20, 0.0, 4.0, 60, "hello world"));
+        proc.part.replaceAll (std::move (notes));
+        proc.renderer.setMode (dmt::SpeechMode::speech);
+
+        auto measure = [&] (bool force, int midiNote, const juce::String& label)
+            -> std::optional<std::pair<double, double>>
+        {
+            proc.renderer.setForcePitch (force);
+            auto pending = proc.part.getNotes().front();
+            pending.midiNote = midiNote;
+
+            auto clip = proc.renderer.renderNow (pending);
+            if (clip == nullptr)
+            {
+                results.check (false, label + ": no clip");
+                return std::nullopt;
+            }
+
+            const auto track = dmt::analysePitch (clip->buffer, clip->sampleRate);
+            if (track.getNumFrames() == 0 || track.medianF0 <= 0.0f)
+            {
+                results.check (false, label + ": no pitch detected");
+                return std::nullopt;
+            }
+
+            std::vector<float> voiced;
+            for (int i = 0; i < track.getNumFrames(); ++i)
+                if (track.voiced[(size_t) i] != 0)
+                    voiced.push_back (track.f0[(size_t) i]);
+
+            double sum = 0.0;
+            for (auto v : voiced) sum += v;
+            const double mean = sum / (double) voiced.size();
+
+            double variance = 0.0, centsVariance = 0.0;
+            for (auto v : voiced)
+            {
+                variance += (v - mean) * (v - mean);
+                const double c = 1200.0 * std::log2 ((double) v / mean);
+                centsVariance += c * c;
+            }
+            const double sd = std::sqrt (variance / (double) voiced.size());
+            const double sdCents = std::sqrt (centsVariance / (double) voiced.size());
+
+            const double target = 440.0 * std::pow (2.0, (midiNote - 69) / 12.0);
+            const double cents = 1200.0 * std::log2 (mean / target);
+
+            std::printf ("  %-16s mean %.1f Hz (target %.1f), sd %.1f Hz / %.0f cents, %+.0f cents\n",
+                         label.toRawUTF8(), mean, target, sd, sdCents, cents);
+
+            return std::pair<double, double> { cents, sdCents };
+        };
+
+        const auto forced = measure (true, 60, "force C4");
+        const auto natural = measure (false, 60, "natural");
+
+
+        if (forced.has_value())
+        {
+            results.check (std::abs (forced->first) < 40.0,
+                           "forced pitch within 40 cents of C4: " + juce::String (forced->first, 0) + " cents");
+            results.check (forced->second < 150.0,
+                           "forced pitch is steady: " + juce::String (forced->second, 0) + " cents sd");
+        }
+
+        if (natural.has_value())
+            results.check (natural->second > forced->second,
+                           "natural melody wanders more than the forced note ("
+                               + juce::String (natural->second, 0) + " vs " + juce::String (forced->second, 0) + " cents)");
     }
 
     proc.setInternalTransport (false);

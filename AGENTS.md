@@ -25,6 +25,10 @@ JUCE лежит в `external/JUCE` (8.0.15, мелкий клон, в git не �
 
 - `PartModel` — ноты и undo на message thread, снапшоты `PartSnapshot` неизменяемы.
 - `RenderManager` — воркер, кэш клипов, публикация плана, синхронный рендер для offline.
+  Force note: TTS → trim → resample → `analysePitch` → `retuneToPitch` (высота + длина
+  за один проход, WSOLA не используется). Natural: resample → WSOLA.
+- `PitchTracker` — f0 по автокорреляции на децимированном сигнале (8 кГц).
+- `Psola` — TD-PSOLA: шаг гранул = период целевой ноты, длительность сохраняется.
 - `SpeechEngine` — интерфейс; `SapiEngine` (Windows), `ToneEngine` (заглушка).
 - `DeeemteeProcessor::processBlock` — планировщик по ppq + микширование.
 - `PianoRoll` — сетка, ноты, редактирование текста.
