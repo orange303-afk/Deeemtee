@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace dmt
 {
@@ -88,86 +89,79 @@ PitchTrack analysePitch (const juce::AudioBuffer<float>& mono, double sampleRate
         return track;
 
     const int numSamples = (int) signal.size();
-    const int numFrames = juce::jmax (0, (numSamples - frameLength) / hop + 1);
+    const int numFrames = juce::jmax (0, (numSamples - frameLength - maxLag) / hop + 1);
 
     track.frameLength = frameLength;
     track.f0.resize ((size_t) numFrames, 0.0f);
     track.voiced.resize ((size_t) numFrames, 0);
 
-    float peakEnergy = 0.0f;
-    for (int f = 0; f < numFrames; ++f)
-        for (int i = 0; i < frameLength; ++i)
-            peakEnergy = juce::jmax (peakEnergy, std::abs (signal[(size_t) (f * hop + i)]));
+    float peak = 0.0f;
+    for (int i = 0; i < numSamples; ++i)
+        peak = juce::jmax (peak, std::abs (signal[(size_t) i]));
 
-    if (peakEnergy < 1.0e-4f)
+    if (peak < 1.0e-4f)
         return track;
+
+    std::vector<double> difference ((size_t) maxLag + 1, 0.0);
+    std::vector<double> normalised ((size_t) maxLag + 1, 0.0);
 
     for (int f = 0; f < numFrames; ++f)
     {
         const float* frame = signal.data() + (size_t) (f * hop);
 
-        double mean = 0.0;
-        for (int i = 0; i < frameLength; ++i)
-            mean += frame[i];
-        mean /= (double) frameLength;
-
         double energy = 0.0;
         for (int i = 0; i < frameLength; ++i)
-        {
-            const double v = frame[i] - mean;
-            energy += v * v;
-        }
+            energy += (double) frame[i] * frame[i];
 
-        const double rms = std::sqrt (energy / (double) frameLength);
-        if (rms < peakEnergy * 0.02 || energy < 1.0e-9)
+        if (std::sqrt (energy / frameLength) < peak * 0.02)
             continue;
 
-        // Normalised autocorrelation over the plausible f0 range.
-        std::vector<double> corr ((size_t) (maxLag - minLag + 1), 0.0);
+        // YIN: squared difference, then cumulative mean normalisation.
+        double runningSum = 0.0;
+        difference[0] = 0.0;
+        normalised[0] = 1.0;
 
-        for (int lag = minLag; lag <= maxLag; ++lag)
+        for (int lag = 1; lag <= maxLag; ++lag)
         {
             double sum = 0.0;
-            const int count = frameLength - lag;
-            for (int i = 0; i < count; ++i)
-                sum += (frame[i] - mean) * (frame[i + lag] - mean);
-            corr[(size_t) (lag - minLag)] = sum / energy;
+            for (int i = 0; i < frameLength; ++i)
+            {
+                const double delta = (double) frame[i] - (double) frame[i + lag];
+                sum += delta * delta;
+            }
+
+            difference[(size_t) lag] = sum;
+            runningSum += sum;
+            normalised[(size_t) lag] = runningSum > 1.0e-12
+                                         ? sum * (double) lag / runningSum
+                                         : 1.0;
         }
 
-        double best = 0.0;
-        int bestLag = minLag;
+        // First dip below the threshold, then follow it to its local minimum.
+        int chosen = -1;
+        constexpr double threshold = 0.18;
+
         for (int lag = minLag; lag <= maxLag; ++lag)
         {
-            const double v = corr[(size_t) (lag - minLag)];
-            if (v > best)
-            {
-                best = v;
-                bestLag = lag;
-            }
-        }
-
-        if (best < 0.35)
-            continue;
-
-        // Prefer the first strong peak so we do not lock onto a subharmonic.
-        int chosen = bestLag;
-        for (int lag = minLag + 1; lag < bestLag; ++lag)
-        {
-            const double v = corr[(size_t) (lag - minLag)];
-            if (v > 0.5 * best && v >= corr[(size_t) (lag - 1 - minLag)]
-                && v >= corr[(size_t) (lag + 1 - minLag)])
+            if (normalised[(size_t) lag] < threshold)
             {
                 chosen = lag;
+                while (chosen + 1 <= maxLag
+                       && normalised[(size_t) (chosen + 1)] < normalised[(size_t) chosen])
+                    ++chosen;
                 break;
             }
         }
 
+        if (chosen < 0)
+            continue;
+
         double refined = (double) chosen;
         if (chosen > minLag && chosen < maxLag)
         {
-            const double a = corr[(size_t) (chosen - 1 - minLag)];
-            const double b = corr[(size_t) (chosen - minLag)];
-            const double c = corr[(size_t) (chosen + 1 - minLag)];
+            const double a = normalised[(size_t) (chosen - 1)];
+            const double b = normalised[(size_t) chosen];
+            const double c = normalised[(size_t) (chosen + 1)];
             const double denom = a - 2.0 * b + c;
             if (std::abs (denom) > 1.0e-12)
                 refined += 0.5 * (a - c) / denom;
@@ -181,7 +175,7 @@ PitchTrack analysePitch (const juce::AudioBuffer<float>& mono, double sampleRate
         track.voiced[(size_t) f] = 1;
     }
 
-    // Median smoothing (5 frames) removes single-frame octave jumps.
+    // Median smoothing (5 frames) removes single-frame jumps.
     std::vector<float> smoothed = track.f0;
     for (int f = 0; f < numFrames; ++f)
     {

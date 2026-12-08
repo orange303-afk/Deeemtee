@@ -1,7 +1,7 @@
 #include "RenderManager.h"
 #include "AudioTools.h"
 #include "PitchTracker.h"
-#include "Psola.h"
+#include "PitchShift.h"
 
 #include <cmath>
 
@@ -221,20 +221,25 @@ std::shared_ptr<const Clip> RenderManager::build (const PhraseNote& note, juce::
 
         if (needed > 1.25 || needed < 0.75)
         {
-            // SAPI rate is coarse: one step is roughly a 1.25x length change.
-            // Positive steps mean "speak slower", which our percent parameter
-            // expresses as a negative offset. Very short notes are clipped rather
-            // than squeezed, so they only get a mild rate nudge.
-            const int limit = needed < 0.7 ? 2 : 8;
-            const int slowerSteps = juce::jlimit (-limit, limit,
-                                                  (int) std::lround (std::log (needed) / std::log (1.25)));
-            const int adjusted = juce::jlimit (-50, 50, userRate - slowerSteps * 5);
+            // Never speed the voice up when the phrase is going to be clipped:
+            // a faster delivery mostly adds sibilance, it does not help.
+            const bool willClip = needed < 0.7;
 
-            if (adjusted != userRate)
+            if (! willClip)
             {
-                RenderedSpeech slower;
-                if (renderSpeech (adjusted, slower))
-                    speech = std::move (slower);
+                // SAPI rate is coarse: one step is roughly a 1.25x length change.
+                // Positive steps mean "speak slower", which our percent parameter
+                // expresses as a negative offset.
+                const int slowerSteps = juce::jlimit (-8, 8,
+                                                      (int) std::lround (std::log (needed) / std::log (1.25)));
+                const int adjusted = juce::jlimit (-50, 50, userRate - slowerSteps * 5);
+
+                if (adjusted != userRate)
+                {
+                    RenderedSpeech slower;
+                    if (renderSpeech (adjusted, slower))
+                        speech = std::move (slower);
+                }
             }
         }
     }
@@ -245,25 +250,54 @@ std::shared_ptr<const Clip> RenderManager::build (const PhraseNote& note, juce::
         force = forcePitch;
     }
 
-    const double pitchRatio = std::pow (2.0, noteToSemitones (note.midiNote) / 12.0);
-    const double speed = (force ? 1.0 : pitchRatio) * (speech.sampleRate / sr);
-    const int resampledLength = juce::jmax (1, (int) std::llround ((double) speech.buffer.getNumSamples() / speed));
+    // Bring the voice to the project rate first.
+    const double srSpeed = speech.sampleRate / sr;
+    const int baseLength = juce::jmax (1, (int) std::llround ((double) speech.buffer.getNumSamples() / srSpeed));
 
-    juce::AudioBuffer<float> shifted;
-    audio::resample (speech.buffer, speed, shifted, resampledLength);
+    juce::AudioBuffer<float> base;
+    audio::resample (speech.buffer, srSpeed, base, baseLength);
+
+    // Pitch by resampling - clean, no granular artefacts - then put the formants
+    // back with a spectral envelope match so the voice keeps its character.
+    const double pitchRatio = std::pow (2.0, noteToSemitones (note.midiNote) / 12.0);
+
+    juce::AudioBuffer<float> pitched;
+    if (force)
+    {
+        const auto track = analysePitch (base, sr);
+        if (track.medianF0 > 0.0f)
+        {
+            const double targetHz = 440.0 * std::pow (2.0, (note.midiNote - 69) / 12.0);
+            flattenPitch (base, track, targetHz, sr, pitched);
+            audio::matchSpectralEnvelope (pitched, base, sr);
+        }
+        else
+        {
+            pitched.makeCopyOf (base);
+        }
+    }
+    else if (std::abs (pitchRatio - 1.0) > 1.0e-6)
+    {
+        const int pitchedLength = juce::jmax (1, (int) std::llround ((double) base.getNumSamples() / pitchRatio));
+        audio::resample (base, pitchRatio, pitched, pitchedLength);
+    }
+    else
+    {
+        pitched.makeCopyOf (base);
+    }
 
     // A very short note should play the start of the phrase, not squeeze all of
     // it into a burst - compressing more than ~1.4x turns into a machine-gun.
     juce::AudioBuffer<float> clipped;
-    const juce::AudioBuffer<float>* source = &shifted;
+    const juce::AudioBuffer<float>* source = &pitched;
 
-    if (fitTarget > 0 && shifted.getNumSamples() > fitTarget)
+    if (fitTarget > 0 && source->getNumSamples() > fitTarget)
     {
-        const double needed = (double) fitTarget / (double) shifted.getNumSamples();
+        const double needed = (double) fitTarget / (double) source->getNumSamples();
 
         if (needed < 0.7)
         {
-            clipped.makeCopyOf (shifted);
+            clipped.makeCopyOf (*source);
             clipped.setSize (1, juce::jmax (64, fitTarget), true, true, true);
 
             // Fade the cut so the chop does not click.
@@ -276,32 +310,14 @@ std::shared_ptr<const Clip> RenderManager::build (const PhraseNote& note, juce::
         }
     }
 
-    // Duration first, pitch second: PSOLA sets both, so in Force note mode it
-    // replaces the separate time stretcher entirely.
     juce::AudioBuffer<float> finalMono;
-
-    if (force)
+    if (m == SpeechMode::fit)
     {
-        const auto track = analysePitch (*source, sr);
-        if (track.medianF0 > 0.0f)
-        {
-            const int targetLength = fitTarget > 0 ? fitTarget : source->getNumSamples();
-
-            const double targetHz = 440.0 * std::pow (2.0, (note.midiNote - 69) / 12.0);
-            retuneToPitch (*source, track, targetHz, targetLength, sr, finalMono);
-        }
+        audio::timeStretch (*source, juce::jmax (16, fitTarget), finalMono);
     }
-
-    if (finalMono.getNumSamples() == 0)
+    else
     {
-        if (m == SpeechMode::fit)
-        {
-            audio::timeStretch (*source, juce::jmax (16, fitTarget), finalMono);
-        }
-        else
-        {
-            finalMono.makeCopyOf (*source);
-        }
+        finalMono.makeCopyOf (*source);
     }
 
     auto clip = std::make_shared<Clip>();

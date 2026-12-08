@@ -21,8 +21,8 @@ set(DMT_PLUGIN_SOURCES
     src/dmt/AudioTools.cpp
     src/dmt/PitchTracker.cpp
     src/dmt/PitchTracker.h
-    src/dmt/Psola.cpp
-    src/dmt/Psola.h
+    src/dmt/PitchShift.cpp
+    src/dmt/PitchShift.h
     src/dmt/AudioTools.h
     src/dmt/SpeechEngine.h
     src/dmt/SapiEngine.cpp

@@ -1,8 +1,9 @@
 #include "AudioTools.h"
 
 #include <cmath>
+#include <complex>
 #include <vector>
-
+#include <juce_dsp/juce_dsp.h>
 namespace dmt::audio
 {
 
@@ -178,6 +179,151 @@ void monoToStereo (const juce::AudioBuffer<float>& mono, juce::AudioBuffer<float
 
     stereo.copyFrom (0, 0, mono, 0, 0, n);
     stereo.copyFrom (1, 0, mono, 0, 0, n);
+}
+
+namespace
+{
+    /** Average magnitude spectrum in dB, one value per FFT bin, smoothed. */
+    std::vector<float> averageSpectrum (const float* data, int numSamples,
+                                        int fftOrder, float smoothingOctaves)
+    {
+        const int fftSize = 1 << fftOrder;
+        const int numBins = fftSize / 2 + 1;
+        std::vector<float> average ((size_t) numBins, 0.0f);
+
+        if (numSamples < fftSize)
+            return average;
+
+        juce::dsp::FFT fft (fftOrder);
+                std::vector<float> window ((size_t) fftSize);
+        for (int i = 0; i < fftSize; ++i)
+            window[(size_t) i] = 0.5f - 0.5f * (float) std::cos (2.0 * juce::MathConstants<double>::pi * i / (fftSize - 1));
+
+        std::vector<float> magnitudes ((size_t) fftSize * 2, 0.0f);
+        int frames = 0;
+
+        for (int start = 0; start + fftSize <= numSamples; start += fftSize / 2)
+        {
+            for (int i = 0; i < fftSize; ++i)
+                magnitudes[(size_t) i] = data[start + i] * window[(size_t) i];
+
+            std::fill (magnitudes.begin() + fftSize, magnitudes.end(), 0.0f);
+            fft.performFrequencyOnlyForwardTransform (magnitudes.data());
+
+            for (int i = 0; i < numBins; ++i)
+                average[(size_t) i] += magnitudes[(size_t) i];
+
+            ++frames;
+        }
+
+        if (frames == 0)
+            return average;
+
+        for (auto& v : average)
+            v = 20.0f * std::log10 (juce::jmax (1.0e-6f, v / (float) frames));
+
+        // Smooth in log-frequency: a moving average whose width grows with frequency.
+        std::vector<float> smoothed (average.size(), 0.0f);
+        for (int i = 0; i < numBins; ++i)
+        {
+            const double freq = (double) i;
+            const int halfWidth = juce::jmax (2, (int) (freq * (std::pow (2.0, smoothingOctaves) - 1.0)));
+            const int from = juce::jmax (0, i - halfWidth);
+            const int to = juce::jmin (numBins - 1, i + halfWidth);
+
+            float sum = 0.0f;
+            for (int k = from; k <= to; ++k)
+                sum += average[(size_t) k];
+            smoothed[(size_t) i] = sum / (float) (to - from + 1);
+        }
+
+        return smoothed;
+    }
+}
+
+void matchSpectralEnvelope (juce::AudioBuffer<float>& signal,
+                            const juce::AudioBuffer<float>& reference,
+                            double sampleRate)
+{
+    juce::ignoreUnused (sampleRate);
+
+    if (signal.getNumChannels() == 0 || reference.getNumChannels() == 0)
+        return;
+
+    constexpr int fftOrder = 11; // 2048
+    const int fftSize = 1 << fftOrder;
+    const int numBins = fftSize / 2 + 1;
+
+    if (signal.getNumSamples() < fftSize || reference.getNumSamples() < fftSize)
+        return;
+
+    const auto refEnvelope = averageSpectrum (reference.getReadPointer (0),
+                                              reference.getNumSamples(), fftOrder, 0.16f);
+    const auto sigEnvelope = averageSpectrum (signal.getReadPointer (0),
+                                              signal.getNumSamples(), fftOrder, 0.16f);
+
+    std::vector<float> gain ((size_t) numBins, 0.0f);
+    for (int i = 0; i < numBins; ++i)
+        gain[(size_t) i] = juce::jlimit (-14.0f, 14.0f,
+                                         refEnvelope[(size_t) i] - sigEnvelope[(size_t) i]);
+
+    // Apply as a zero-phase filter: magnitude scaled, phases untouched.
+    juce::dsp::FFT fft (fftOrder);
+        std::vector<float> magnitudes ((size_t) fftSize * 2, 0.0f);
+    std::vector<juce::dsp::Complex<float>> spectrum ((size_t) fftSize);
+    std::vector<juce::dsp::Complex<float>> timeData ((size_t) fftSize);
+    std::vector<float> window ((size_t) fftSize);
+    std::vector<float> output ((size_t) signal.getNumSamples(), 0.0f);
+    std::vector<float> windowSum ((size_t) signal.getNumSamples(), 0.0f);
+
+    for (int i = 0; i < fftSize; ++i)
+        window[(size_t) i] = 0.5f - 0.5f * (float) std::cos (2.0 * juce::MathConstants<double>::pi * i / (fftSize - 1));
+
+    juce::AudioBuffer<float> input;
+    input.makeCopyOf (signal);
+    const auto* src = input.getReadPointer (0);
+
+    std::vector<float> frame ((size_t) fftSize, 0.0f);
+    const int hop = fftSize / 4;
+
+    for (int start = 0; start + fftSize <= signal.getNumSamples() + fftSize; start += hop)
+    {
+        for (int i = 0; i < fftSize; ++i)
+        {
+            const int index = start + i;
+            frame[(size_t) i] = (index < signal.getNumSamples() ? src[index] : 0.0f) * window[(size_t) i];
+        }
+
+        for (int i = 0; i < fftSize; ++i)
+            timeData[(size_t) i] = { frame[(size_t) i], 0.0f };
+
+        fft.perform (timeData.data(), spectrum.data(), false);
+
+        for (int i = 0; i <= fftSize / 2; ++i)
+        {
+            const float g = juce::Decibels::decibelsToGain (gain[(size_t) i]);
+            spectrum[(size_t) i] *= g;
+
+            if (i > 0 && i < fftSize / 2)
+                spectrum[(size_t) (fftSize - i)] = std::conj (spectrum[(size_t) i]);
+        }
+
+        fft.perform (spectrum.data(), timeData.data(), true);
+
+        for (int i = 0; i < fftSize; ++i)
+        {
+            const int index = start + i;
+            if (index >= signal.getNumSamples())
+                break;
+
+            output[(size_t) index] += timeData[(size_t) i].real() * window[(size_t) i];
+            windowSum[(size_t) index] += window[(size_t) i] * window[(size_t) i];
+        }
+    }
+
+    auto* dst = signal.getWritePointer (0);
+    for (int i = 0; i < signal.getNumSamples(); ++i)
+        dst[i] = windowSum[(size_t) i] > 1.0e-4f ? output[(size_t) i] / windowSum[(size_t) i] : 0.0f;
 }
 
 } // namespace dmt::audio
