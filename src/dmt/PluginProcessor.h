@@ -60,6 +60,7 @@ public:
     /** Fallback transport for the standalone app and for automated tests. */
     void setInternalTransport (bool shouldPlay) noexcept { internalTransport.store (shouldPlay); }
     void setInternalPosition (double beat) noexcept { internalPpq.store (beat); }
+    void setInternalTempo (double bpm);
     bool isUsingInternalTransport() const noexcept { return internalTransport.load(); }
 
     double getPlayheadBeat() const noexcept { return hostPpq.load(); }
@@ -98,6 +99,7 @@ private:
 
     std::atomic<bool> internalTransport { false };
     std::atomic<double> internalPpq { 0.0 };
+    std::atomic<double> internalTempo { 120.0 };
 
     double lastPpq = 0.0, lastSpb = 0.0;
     int lastBlockSize = 0;

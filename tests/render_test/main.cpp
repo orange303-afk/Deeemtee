@@ -203,7 +203,31 @@ int main (int argc, char** argv)
     {
         std::printf ("test 4: demo part\n");
         proc.loadDemoPart();
-        const double seconds = 20.0;
+        const double seconds = 14.0;
+
+        auto renderDemo = [&] (const juce::String& voiceId, dmt::SpeechMode mode,
+                               double bpm, const juce::String& fileName)
+        {
+            proc.setVoiceId (voiceId);
+            proc.setInternalTempo (bpm);
+            proc.apvts.getParameter ("mode")->setValueNotifyingHost (mode == dmt::SpeechMode::fit ? 1.0f : 0.0f);
+            proc.renderer.setMode (mode);
+            proc.renderer.ensureAllRendered();
+
+            juce::AudioBuffer<float> out (2, (int) (seconds * kSampleRate));
+            out.clear();
+            proc.setInternalPosition (0.0);
+            renderSeconds (proc, seconds, out, 0);
+
+            const auto file = outDir.getChildFile (fileName);
+            writeWav (file, out);
+
+            float peak = 0.0f;
+            for (int ch = 0; ch < 2; ++ch)
+                peak = juce::jmax (peak, out.getMagnitude (ch, 0, out.getNumSamples()));
+
+            results.check (peak > 0.01f, file.getFileName() + " peak " + juce::String (peak, 3));
+        };
 
         const auto voices = proc.getVoices();
 
@@ -222,40 +246,22 @@ int main (int argc, char** argv)
             }
         }
 
-        for (size_t v = 0; v < demoVoices.size(); ++v)
+        // 100 BPM: short syllables sit on half beats, whole words stretch over 1-3 beats.
+        for (auto& voice : demoVoices)
         {
-            std::printf ("  voice %d: %s\n", (int) v, demoVoices[v].name.toRawUTF8());
-            proc.setVoiceId (demoVoices[v].id);
+            auto tag = voice.name.retainCharacters ("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+            if (tag.isEmpty())
+                tag = "voice";
 
-            for (int mode = 0; mode < 2; ++mode)
-            {
-                std::printf ("  mode %d: render\n", mode);
-                proc.apvts.getParameter ("mode")->setValueNotifyingHost (mode == 0 ? 0.0f : 1.0f);
-                proc.renderer.setMode (mode == 0 ? dmt::SpeechMode::speech : dmt::SpeechMode::fit);
-                proc.renderer.ensureAllRendered();
-                std::printf ("  mode %d: rendered\n", mode);
-
-                juce::AudioBuffer<float> out (2, (int) (seconds * kSampleRate));
-                out.clear();
-                proc.setInternalPosition (0.0);
-                renderSeconds (proc, seconds, out, 0);
-                std::printf ("  mode %d: processed\n", mode);
-
-                auto tag = demoVoices[v].name.retainCharacters ("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
-                if (tag.isEmpty())
-                    tag = juce::String ((int) v);
-
-                const auto file = outDir.getChildFile ("03_demo_" + tag
-                                                       + (mode == 0 ? "_speech.wav" : "_fit.wav"));
-                writeWav (file, out);
-
-                float peak = 0.0f;
-                for (int ch = 0; ch < 2; ++ch)
-                    peak = juce::jmax (peak, out.getMagnitude (ch, 0, out.getNumSamples()));
-
-                results.check (peak > 0.01f, file.getFileName() + " peak " + juce::String (peak, 3));
-            }
+            renderDemo (voice.id, dmt::SpeechMode::fit, 100.0, "03_demo_" + tag + "_fit.wav");
+            renderDemo (voice.id, dmt::SpeechMode::speech, 100.0, "03_demo_" + tag + "_speech.wav");
         }
+
+        // A slower take on the default voice, to hear how far stretching can go.
+        if (! demoVoices.empty())
+            renderDemo (demoVoices.front().id, dmt::SpeechMode::fit, 80.0, "04_demo_slow80_fit.wav");
+
+        proc.setInternalTempo (120.0);
     }
 
     proc.setInternalTransport (false);

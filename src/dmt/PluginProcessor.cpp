@@ -29,45 +29,27 @@ namespace
 
     const DemoNote demoPart[] =
     {
-        { 0.00, 0.50, 48, "dmt" },
-        { 0.50, 0.50, 48, "is" },
-        { 1.00, 0.50, 55, "the" },
-        { 1.50, 0.50, 55, "key" },
-        { 2.00, 0.50, 58, "to" },
-        { 2.50, 0.50, 58, "di-" },
-        { 3.00, 1.00, 60, "vine" },
-        { 4.00, 0.50, 53, "mo-" },
-        { 4.50, 0.50, 53, "ments" },
-        { 5.00, 0.50, 55, "of" },
-        { 5.50, 0.50, 55, "truth" },
-        { 6.00, 1.50, 58, "shpongle" },
-        { 8.00, 0.25, 60, "and" },
-        { 8.25, 0.25, 60, "the" },
-        { 8.50, 0.50, 60, "world" },
-        { 9.00, 0.50, 58, "turns" },
-        { 9.50, 0.50, 58, "in-" },
-        { 10.0, 1.00, 55, "side" },
-        { 11.0, 0.50, 53, "out" },
-        { 11.5, 0.50, 53, "of" },
-        { 12.0, 0.50, 51, "your" },
-        { 12.5, 0.50, 51, "mind" },
-        { 13.0, 2.00, 48, "forever" },
-        { 16.0, 0.25, 55, "di" },
-        { 16.25, 0.25, 55, "di" },
-        { 16.5, 0.25, 58, "di" },
-        { 16.75, 0.25, 58, "di" },
-        { 17.0, 0.25, 55, "vi" },
-        { 17.25, 0.25, 55, "vi" },
-        { 17.5, 0.25, 51, "vi" },
-        { 17.75, 0.25, 51, "vi" },
-        { 18.0, 0.25, 48, "mo" },
-        { 18.25, 0.25, 48, "mo" },
-        { 18.5, 0.25, 51, "mo" },
-        { 18.75, 0.25, 51, "mo" },
-        { 19.0, 0.25, 55, "ments" },
-        { 19.25, 0.25, 55, "ments" },
-        { 19.5, 0.50, 58, "of" },
-        { 20.0, 1.00, 60, "truth" },
+        // Bar 1: one long word, a breath, then a stretched phrase
+        { 0.00, 1.00, 48, "divine" },
+        { 2.00, 2.00, 55, "moments of truth" },
+
+        // Bar 2: medium notes with a gap
+        { 4.00, 1.50, 60, "nothing is" },
+        { 6.00, 1.00, 58, "something" },
+        { 7.00, 1.00, 55, "worth" },
+
+        // Bar 3: two short syllables, then a long stretched phrase
+        { 8.00, 0.50, 63, "di" },
+        { 8.50, 0.50, 63, "vi-" },
+        { 9.00, 3.00, 60, "ne moments of truth" },
+
+        // Bar 4: sparse, stretched
+        { 12.0, 2.00, 48, "dmt is the key" },
+
+        // Bar 5: rhythm with space between hits, long tail
+        { 16.0, 0.50, 55, "di" },
+        { 17.0, 0.50, 58, "vi" },
+        { 18.0, 2.00, 55, "moments of truth" },
     };
 }
 
@@ -189,6 +171,12 @@ void DeeemteeProcessor::setVoiceId (const juce::String& id)
     renderer.getEngine().setVoice (id);
     renderer.setVoice (id);
     renderer.setPart (part.getSnapshot());
+}
+
+void DeeemteeProcessor::setInternalTempo (double bpm)
+{
+    internalTempo.store (juce::jlimit (20.0, 999.0, bpm));
+    renderer.setTempo (bpm);
 }
 
 void DeeemteeProcessor::loadDemoPart()
@@ -369,6 +357,9 @@ void DeeemteeProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     bpm = juce::jlimit (20.0, 999.0, bpm);
 
     const bool hostHasPosition = havePpq;
+
+    if (! hostHasPosition)
+        bpm = internalTempo.load();
 
     if (! havePpq && internalTransport.load())
     {
