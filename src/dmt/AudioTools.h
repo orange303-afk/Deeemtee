@@ -25,13 +25,4 @@ void trimSilence (juce::AudioBuffer<float>& buffer, float threshold = 0.002f,
 /** Copies mono into a stereo buffer. */
 void monoToStereo (const juce::AudioBuffer<float>& mono, juce::AudioBuffer<float>& stereo);
 
-/**
-    Matches the long-term spectral envelope of `signal` to `reference`.
-    Used after a pitch shift by resampling: the resample moves the formants up,
-    this filter puts them back where the voice had them, so the timbre survives.
-*/
-void matchSpectralEnvelope (juce::AudioBuffer<float>& signal,
-                            const juce::AudioBuffer<float>& reference,
-                            double sampleRate);
-
 } // namespace dmt::audio
