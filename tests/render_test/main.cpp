@@ -558,6 +558,76 @@ int main (int argc, char** argv)
         presetFile.deleteFile();
     }
 
+    // ---- 8. MIDI Script Mode: chords, sequence, Note Off gating & state ----
+    {
+        std::printf ("test 8: MIDI Script mode\n");
+        proc.setInternalTransport (false);
+        proc.setMidiScriptText ("divine moments\n\nsecond line\nthird phrase");
+        proc.setMidiScriptMode (true);
+        proc.resetMidiScriptCursor();
+        proc.renderer.ensureAllRendered();
+
+        auto runMidiBlocks = [&] (int numBlocks, const juce::MidiBuffer& firstBlockMidi, float& outPeak)
+        {
+            juce::AudioBuffer<float> blk (2, kBlockSize);
+            outPeak = 0.0f;
+            for (int b = 0; b < numBlocks; ++b)
+            {
+                blk.clear();
+                juce::MidiBuffer m = (b == 0) ? firstBlockMidi : juce::MidiBuffer();
+                proc.processBlock (blk, m);
+                outPeak = juce::jmax (outPeak, blk.getMagnitude (0, 0, kBlockSize));
+            }
+        };
+
+        // 8a. 3-note chord within 5 ms sings line 0 together and advances next line to line 2 (skipping blank line 1)
+        juce::MidiBuffer chordOn;
+        chordOn.addEvent (juce::MidiMessage::noteOn (1, 60, 0.85f), 0);
+        chordOn.addEvent (juce::MidiMessage::noteOn (1, 64, 0.85f), 64);
+        chordOn.addEvent (juce::MidiMessage::noteOn (1, 67, 0.85f), 128);
+
+        float chordPeak = 0.0f;
+        runMidiBlocks (20, chordOn, chordPeak);
+        results.check (chordPeak > 0.05f, "MIDI Script chord produced audio: peak " + juce::String (chordPeak, 3));
+        results.check (proc.getMidiScriptNextEditorLine() == 2,
+                       "MIDI Script chord advanced once to line 2 (got " + juce::String (proc.getMidiScriptNextEditorLine()) + ")");
+
+        // Release chord via Note Off (CHOP/FIT gate)
+        juce::MidiBuffer chordOff;
+        chordOff.addEvent (juce::MidiMessage::noteOff (1, 60), 0);
+        chordOff.addEvent (juce::MidiMessage::noteOff (1, 64), 0);
+        chordOff.addEvent (juce::MidiMessage::noteOff (1, 67), 0);
+        float offPeak = 0.0f;
+        runMidiBlocks (20, chordOff, offPeak);
+        float afterReleasePeak = 0.0f;
+        runMidiBlocks (8, juce::MidiBuffer(), afterReleasePeak);
+        results.check (proc.getMidiScriptActiveEditorLine() == -1 && afterReleasePeak < 0.01f,
+                       "MIDI Script Note Off gated voices cleanly: tail " + juce::String (afterReleasePeak, 4));
+
+        // 8b. Next single note plays line 2 and advances to line 3
+        juce::MidiBuffer nextNote;
+        nextNote.addEvent (juce::MidiMessage::noteOn (1, 69, 0.9f), 0);
+        float note2Peak = 0.0f;
+        runMidiBlocks (15, nextNote, note2Peak);
+        results.check (note2Peak > 0.05f, "MIDI Script 2nd note produced audio");
+        results.check (proc.getMidiScriptNextEditorLine() == 3,
+                       "MIDI Script advanced to line 3 (got " + juce::String (proc.getMidiScriptNextEditorLine()) + ")");
+
+        // 8c. State round-trip preserves midiScriptMode & midiScriptText
+        juce::MemoryBlock stateBlock;
+        proc.getStateInformation (stateBlock);
+
+        dmt::DeeemteeProcessor restoredMidi;
+        restoredMidi.setPlayConfigDetails (0, 2, kSampleRate, kBlockSize);
+        restoredMidi.prepareToPlay (kSampleRate, kBlockSize);
+        restoredMidi.setStateInformation (stateBlock.getData(), (int) stateBlock.getSize());
+        results.check (restoredMidi.isMidiScriptMode(), "state round-trip restores midiScriptMode");
+        results.check (restoredMidi.getMidiScriptText() == proc.getMidiScriptText(),
+                       "state round-trip restores midiScriptText");
+
+        proc.setMidiScriptMode (false);
+    }
+
     proc.setInternalTransport (false);
 
     std::printf ("\n%d check(s) failed. Files in %s\n", results.failed, outDir.getFullPathName().toRawUTF8());

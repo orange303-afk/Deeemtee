@@ -214,7 +214,8 @@ private:
 DeeemteeEditor::DeeemteeEditor (DeeemteeProcessor& p)
     : juce::AudioProcessorEditor (&p),
       processor (p),
-      pianoRoll (p)
+      pianoRoll (p),
+      midiTextEditor (p)
 {
     setLookAndFeel (&lookAndFeel);
 
@@ -342,27 +343,13 @@ DeeemteeEditor::DeeemteeEditor (DeeemteeProcessor& p)
     addAndMakeVisible (presetBox);
 
     importMidiButton.setWantsKeyboardFocus (false);
-    importMidiButton.setTooltip ("Import MIDI file (.mid) or drag-and-drop from DAW / Explorer");
+    importMidiButton.setClickingTogglesState (true);
+    importMidiButton.setToggleState (processor.isMidiScriptMode(), juce::dontSendNotification);
+    importMidiButton.setTooltip ("Toggle MIDI Script mode (1 line = 1 MIDI note/chord). Drag-and-drop .mid files anywhere to import.");
     importMidiButton.onClick = [this]
     {
-        juce::Component::SafePointer<DeeemteeEditor> safeThis (this);
-        fileChooser = std::make_unique<juce::FileChooser> (
-            "Import MIDI file", juce::File(), "*.mid;*.midi;*.smf");
-        fileChooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                                  [safeThis] (const juce::FileChooser& fc)
-        {
-            if (safeThis == nullptr)
-                return;
-            const auto f = fc.getResult();
-            if (f.existsAsFile())
-            {
-                juce::String err;
-                if (! safeThis->processor.importMidiFile (f, err) && err.isNotEmpty())
-                    safeThis->statusLabel.setText (err, juce::dontSendNotification);
-                safeThis->pianoRoll.repaint();
-            }
-            safeThis->pianoRoll.grabKeyboardFocus();
-        });
+        processor.setMidiScriptMode (importMidiButton.getToggleState());
+        updateInputModeUi (true);
     };
     addAndMakeVisible (importMidiButton);
 
@@ -378,13 +365,23 @@ DeeemteeEditor::DeeemteeEditor (DeeemteeProcessor& p)
     addAndMakeVisible (recMidiButton);
 
     clearButton.setWantsKeyboardFocus (false);
-    clearButton.setTooltip ("Clear all notes from Piano Roll");
+    clearButton.setTooltip ("Clear all notes (Piano Roll) or clear script text (MIDI mode)");
     clearButton.onClick = [this]
     {
-        processor.part.beginTransaction();
-        processor.part.clear();
-        processor.part.endTransaction();
-        pianoRoll.grabKeyboardFocus();
+        if (processor.isMidiScriptMode())
+        {
+            processor.setMidiScriptText ({});
+            processor.resetMidiScriptCursor();
+            midiTextEditor.syncFromProcessor();
+            midiTextEditor.focusEditor();
+        }
+        else
+        {
+            processor.part.beginTransaction();
+            processor.part.clear();
+            processor.part.endTransaction();
+            pianoRoll.grabKeyboardFocus();
+        }
     };
     addAndMakeVisible (clearButton);
 
@@ -477,10 +474,14 @@ DeeemteeEditor::DeeemteeEditor (DeeemteeProcessor& p)
     addAndMakeVisible (aboutButton);
 
     addAndMakeVisible (pianoRoll);
+    addChildComponent (midiTextEditor);
 
     aboutOverlay = std::make_unique<AboutOverlay> ([this]
     {
-        pianoRoll.grabKeyboardFocus();
+        if (processor.isMidiScriptMode())
+            midiTextEditor.focusEditor();
+        else
+            pianoRoll.grabKeyboardFocus();
     });
     aboutOverlay->setVisible (false);
     addChildComponent (*aboutOverlay);
@@ -498,9 +499,18 @@ DeeemteeEditor::DeeemteeEditor (DeeemteeProcessor& p)
             safeEditor->pianoRoll.frameNotesInView();
         }
     };
+    processor.onMidiScriptChanged = [safeEditor]
+    {
+        if (safeEditor != nullptr)
+        {
+            safeEditor->midiTextEditor.syncFromProcessor();
+            safeEditor->updateInputModeUi (false);
+        }
+    };
 
     refreshVoices();
     refreshPresets();
+    updateInputModeUi (false);
 
     setResizable (true, false);
     setResizeLimits (1040, 580, 2400, 1500);
@@ -522,9 +532,33 @@ DeeemteeEditor::~DeeemteeEditor()
     stopTimer();
     fileChooser.reset();
     processor.onPartImported = nullptr;
+    processor.onMidiScriptChanged = nullptr;
     pianoRoll.removeKeyListener (this);
     removeKeyListener (this);
     setLookAndFeel (nullptr);
+}
+
+void DeeemteeEditor::updateInputModeUi (bool grabFocus)
+{
+    const bool isMidiMode = processor.isMidiScriptMode();
+    if (importMidiButton.getToggleState() != isMidiMode)
+        importMidiButton.setToggleState (isMidiMode, juce::dontSendNotification);
+
+    pianoRoll.setVisible (! isMidiMode);
+    midiTextEditor.setVisible (isMidiMode);
+    recMidiButton.setEnabled (! isMidiMode);
+    snapBox.setEnabled (! isMidiMode);
+
+    if (isMidiMode)
+    {
+        midiTextEditor.syncFromProcessor();
+        if (grabFocus)
+            midiTextEditor.focusEditor();
+    }
+    else if (grabFocus)
+    {
+        pianoRoll.grabKeyboardFocus();
+    }
 }
 
 void DeeemteeEditor::configureRotaryKnob (juce::Slider& slider, juce::Colour capColour,
@@ -841,6 +875,7 @@ void DeeemteeEditor::resized()
     aboutButton.setBounds (aboutArea);
     statusLabel.setBounds (footer.reduced (6, 0));
     pianoRoll.setBounds (screenInner);
+    midiTextEditor.setBounds (screenInner);
 
     if (aboutOverlay != nullptr)
         aboutOverlay->setBounds (getLocalBounds());
@@ -866,9 +901,18 @@ void DeeemteeEditor::timerCallback()
     if (recMidiButton.getToggleState() != recArmed)
         recMidiButton.setToggleState (recArmed, juce::dontSendNotification);
 
+    const bool isMidiMode = processor.isMidiScriptMode();
+    if (importMidiButton.getToggleState() != isMidiMode || midiTextEditor.isVisible() != isMidiMode)
+        updateInputModeUi (false);
+
     auto status = processor.getStatusText();
     if (status.isEmpty())
-        status = "Mid-drag: pan | Alt+drag: copy | Up/Down (Shift+12): transpose | Ctrl+A: all | Drop .mid or Rec MIDI";
+    {
+        if (isMidiMode)
+            status = "MIDI Mode: 1 line = 1 note/chord | Click line # to set next | CHOP: gate | FIT: sustain vowel | SPEECH: one-shot";
+        else
+            status = "Mid-drag: pan | Alt+drag: copy | Up/Down (Shift+12): transpose | Ctrl+A: all | Drop .mid or Rec MIDI";
+    }
 
     if (processor.getEngineName().containsIgnoreCase ("tone"))
         status = "No SAPI voice installed (test tone). " + status;
@@ -896,6 +940,9 @@ bool DeeemteeEditor::keyPressed (const juce::KeyPress& key, juce::Component*)
         }
         return true;
     }
+
+    if (processor.isMidiScriptMode())
+        return false;
 
     if (pianoRoll.isEditingText())
         return false;
@@ -953,6 +1000,11 @@ bool DeeemteeEditor::isInterestedInFileDrag (const juce::StringArray& files)
 
 void DeeemteeEditor::filesDropped (const juce::StringArray& files, int x, int y)
 {
+    if (processor.isMidiScriptMode())
+    {
+        processor.setMidiScriptMode (false);
+        updateInputModeUi (false);
+    }
     pianoRoll.filesDropped (files, x, y);
 }
 

@@ -44,6 +44,8 @@ set(DMT_PLUGIN_SOURCES
     src/dmt/HardwareLookAndFeel.h
     src/dmt/PianoRoll.cpp
     src/dmt/PianoRoll.h
+    src/dmt/MidiTextEditor.cpp
+    src/dmt/MidiTextEditor.h
     src/dmt/PartModel.cpp
     src/dmt/PartModel.h
     src/dmt/RenderManager.cpp

@@ -1,0 +1,54 @@
+name: Build macOS Universal PKG
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master, main]
+    paths:
+      - 'CMakeLists.txt'
+      - 'src/**'
+      - 'assets/**'
+      - 'tools/macos/**'
+      - '.github/workflows/build-macos.yml'
+
+jobs:
+  build-macos-universal:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch external dependencies
+        run: |
+          mkdir -p external
+          git clone --depth 1 --branch 8.0.15 https://github.com/juce-framework/JUCE.git external/JUCE
+          git clone https://github.com/mmorise/World.git external/World
+          git -C external/World checkout c794856
+          git clone https://github.com/Signalsmith-Audio/signalsmith-stretch.git external/signalsmith-stretch
+          git -C external/signalsmith-stretch checkout 88061fd
+          git clone --depth 1 --branch 0.6.6 https://github.com/Signalsmith-Audio/linear.git external/signalsmith-linear
+
+      - name: Configure CMake (Universal arm64 + x86_64)
+        run: |
+          cmake -S . -B build-mac \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DDEEEMTEE_UNIVERSAL=ON \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+
+      - name: Build VST3, AU, and Standalone
+        run: |
+          cmake --build build-mac --config Release --parallel \
+            --target Deeemtee_VST3 Deeemtee_AU Deeemtee_Standalone
+
+      - name: Build macOS Universal PKG Installer (with quarantine-removal postinstall)
+        run: |
+          chmod +x tools/macos/build_pkg.sh tools/macos/scripts/postinstall
+          ./tools/macos/build_pkg.sh build-mac dist 0.2.0
+
+      - name: Upload macOS Universal PKG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Deeemtee-macOS-Universal-PKG
+          path: dist/Deeemtee-*-macOS-Universal.pkg
+          retention-days: 30

@@ -31,11 +31,22 @@ struct PlanNote
     std::shared_ptr<const Clip> clip; // null while still rendering
 };
 
+struct PlanScriptLine
+{
+    int lineIndex = 0;
+    bool hasText = false;
+    std::shared_ptr<const Clip> clip; // pre-rendered at C4 (60), natural length
+    int sustainStartSample = -1;      // best steady-vowel loop start in samples
+    int sustainEndSample = -1;        // best steady-vowel loop end in samples
+    double baseMidiNote = 60.0;       // effective pitch of clip
+};
+
 /** Immutable playback plan read by the audio thread. */
 struct PlaybackPlan
 {
     juce::uint64 generation = 0;
     std::vector<PlanNote> notes;
+    std::vector<PlanScriptLine> scriptLines;
 };
 
 /** Rendering parameters bundled cleanly so RenderManager and Processor stay in sync. */
@@ -86,6 +97,8 @@ public:
     void setLegatoGlide (bool enabled);
     void setVoice (const juce::String& voiceId);
     void setPart (PartPtr newPart);
+    void setMidiScriptMode (bool enabled);
+    void setMidiScriptLines (std::vector<MidiScriptLine> lines);
     void setPriorityNote (juce::int64 noteId) noexcept { priorityNoteId.store (noteId, std::memory_order_release); }
 
     // Audio thread (lock-free, wait-free)
@@ -131,6 +144,14 @@ private:
         juce::String cacheKey;
     };
 
+    struct ScriptClipEntry
+    {
+        std::shared_ptr<const Clip> clip;
+        int sustainStartSample = -1;
+        int sustainEndSample = -1;
+        double baseMidiNote = 60.0;
+    };
+
     void run() override;
     std::vector<ResolvedNoteJob> resolvePartJobs (const PartSnapshot& snapshot,
                                                   const RenderSettings& s,
@@ -138,6 +159,8 @@ private:
                                                   double sr, double bpm) const;
     juce::String makeContentKey (const ResolvedNoteJob& job, const RenderSettings& s,
                                  double sr, double bpm) const;
+    juce::String makeScriptKey (const juce::String& text, const RenderSettings& s,
+                                const juce::String& globalVoice, double sr) const;
     std::shared_ptr<const AnalyzedSpeech> getOrAnalyse (const juce::String& voiceId,
                                                         const juce::String& text,
                                                         int sapiRatePercent,
@@ -145,6 +168,7 @@ private:
                                                         bool needWorld,
                                                         juce::String& error);
     std::shared_ptr<const Clip> buildJob (const ResolvedNoteJob& job, juce::String& error);
+    ScriptClipEntry buildScriptLine (const juce::String& text, juce::String& error);
     void publish();
     void prune();
     void trigger();
@@ -153,6 +177,8 @@ private:
 
     mutable juce::CriticalSection lock;
     PartPtr part;
+    bool midiScriptMode = false;
+    std::vector<MidiScriptLine> midiScriptLines;
     double sampleRate = 44100.0;
     double tempo = 120.0;
     RenderSettings settings;
@@ -162,6 +188,8 @@ private:
     std::map<juce::String, std::shared_ptr<const AnalyzedSpeech>> analysisCache;
     // Level-2 cache: synthesized stereo clips (keyed by content, NOT note.id)
     std::map<juce::String, std::shared_ptr<const Clip>> clips;
+    // Level-2 cache for MIDI script base clips (rendered at C4, natural length)
+    std::map<juce::String, ScriptClipEntry> scriptClips;
     juce::String lastError;
 
     std::atomic<PlaybackPlan*> plan { nullptr };

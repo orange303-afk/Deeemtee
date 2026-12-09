@@ -1,0 +1,22 @@
+#!/bin/bash
+set -e
+
+# Remove macOS Gatekeeper quarantine flags from freshly installed Deeemtee bundles
+TARGETS=(
+  "/Library/Audio/Plug-Ins/VST3/Deeemtee.vst3"
+  "/Library/Audio/Plug-Ins/Components/Deeemtee.component"
+  "/Applications/Deeemtee.app"
+)
+
+for target in "${TARGETS[@]}"; do
+  if [ -e "$target" ]; then
+    /usr/bin/xattr -dr com.apple.quarantine "$target" 2>/dev/null || true
+    /usr/bin/xattr -cr "$target" 2>/dev/null || true
+    /usr/bin/codesign --force --deep --sign - "$target" 2>/dev/null || true
+  fi
+done
+
+# Refresh AudioUnit Component Registrar so DAWs immediately detect the updated AU
+/usr/bin/killall -9 AudioComponentRegistrar 2>/dev/null || true
+
+exit 0

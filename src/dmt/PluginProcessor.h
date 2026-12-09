@@ -10,6 +10,15 @@
 #include "SapiEngine.h"
 #include "ToneEngine.h"
 
+#if defined (_MSC_VER)
+ #pragma warning (push)
+ #pragma warning (disable : 4244 4267 4458 4100 4305)
+#endif
+#include "signalsmith-stretch.h"
+#if defined (_MSC_VER)
+ #pragma warning (pop)
+#endif
+
 #include <array>
 
 namespace dmt
@@ -85,6 +94,20 @@ public:
     void setMidiCaptureEnabled (bool enabled) noexcept { midiCaptureEnabled.store (enabled, std::memory_order_release); }
     bool isMidiCaptureEnabled() const noexcept { return midiCaptureEnabled.load (std::memory_order_acquire); }
 
+    /** Alternative MIDI Script mode: one line of text = one phrase triggered in order by incoming MIDI. */
+    void setMidiScriptMode (bool enabled);
+    bool isMidiScriptMode() const noexcept { return midiScriptMode.load (std::memory_order_acquire); }
+
+    juce::String getMidiScriptText() const;
+    void setMidiScriptText (const juce::String& text);
+    void setMidiScriptCursorToEditorLine (int editorLineIndex);
+    void resetMidiScriptCursor() noexcept;
+    int getMidiScriptNextEditorLine() const noexcept { return midiScriptNextEditorLine.load (std::memory_order_acquire); }
+    int getMidiScriptActiveEditorLine() const noexcept { return midiScriptActiveEditorLine.load (std::memory_order_acquire); }
+
+    /** Optional UI hook invoked on message thread when preset/state changes MIDI script mode or text. */
+    std::function<void()> onMidiScriptChanged;
+
     /** Headless fallback transport used only by automated render tests (when no DAW PlayHead exists). */
     void setInternalTransport (bool shouldPlay) noexcept { internalTransport.store (shouldPlay); }
     void setInternalPosition (double beat) noexcept { internalPpq.store (juce::jmax (0.0, beat)); }
@@ -106,6 +129,7 @@ private:
     void syncAllRenderSettings();
 
     static constexpr int kMaxVoices = 32;
+    static constexpr int kMaxMidiVoices = 8;
 
     struct Voice
     {
@@ -120,11 +144,49 @@ private:
         int fadeOutTotal = 0;
     };
 
+    struct MidiLiveVoice
+    {
+        signalsmith::stretch::SignalsmithStretch<float> stretch { 0xD3337E };
+        std::vector<float> scratchIn;
+        std::vector<float> scratchOut;
+
+        bool active = false;
+        bool noteHeld = false;
+        bool releasing = false;
+        bool useVarispeed = false;
+        int midiNote = 60;
+        int editorLineIndex = 0;
+        int blockStartOffset = 0;
+        const Clip* clip = nullptr;
+        juce::uint64 planGen = 0;
+        juce::uint64 startOrder = 0;
+
+        double readPos = 0.0;        // fractional sample pos for varispeed
+        double varispeedRatio = 1.0;
+        int stretchReadPos = 0;      // source sample cursor for Signalsmith Stretch
+        int emittedSamples = 0;      // output samples emitted so far
+        int sustainStart = -1;
+        int sustainEnd = -1;
+
+        float gain = 1.0f;
+        float env = 1.0f;
+        float releaseStep = 0.0f;
+    };
+
     void mixVoice (juce::AudioBuffer<float>& out, int startInBlock, Voice& voice);
     void startVoice (juce::AudioBuffer<float>& out, const PlanNote& note, juce::uint64 planGen,
                      int startInBlock, juce::int64 clipOffset, float gain, bool transportBound);
     void clearTransportVoices();
     void fadeOutTransportVoices (int fadeSamples);
+
+    void startMidiLiveVoice (juce::AudioBuffer<float>& out, const PlanScriptLine& line,
+                             juce::uint64 planGen, int startInBlock, int midiNote, float velocity,
+                             double sr);
+    void mixMidiLiveVoice (juce::AudioBuffer<float>& out, int startInBlock, MidiLiveVoice& v,
+                           SpeechMode speechMode, double sr);
+    void releaseMidiLiveVoice (MidiLiveVoice& v, double sr) noexcept;
+    void releaseAllMidiLiveVoices (double sr) noexcept;
+    void syncMidiScriptToRenderer();
 
     juce::ValueTree createStateTree();
     bool applyStateTree (const juce::ValueTree& state);
@@ -136,11 +198,28 @@ private:
     std::atomic<float>* gainParam = nullptr;
     std::atomic<float>* playModeParam = nullptr;
     std::atomic<float>* widthParam = nullptr;
+    std::atomic<float>* modeParam = nullptr;
+    std::atomic<float>* engineParam = nullptr;
+    std::atomic<float>* formantLinkParam = nullptr;
 
     juce::LinearSmoothedValue<float> outputGain { 1.0f };
     EffectsRack fxRack;
 
     std::array<Voice, kMaxVoices> voices {};
+    std::array<MidiLiveVoice, kMaxMidiVoices> midiVoices {};
+    juce::uint64 midiVoiceOrderCounter = 0;
+
+    // MIDI Script mode state
+    std::atomic<bool> midiScriptMode { false };
+    mutable juce::CriticalSection midiScriptLock;
+    juce::String midiScriptText;
+    int midiScriptCursor = 0; // audio-thread playable line index
+    std::atomic<int> midiScriptJumpIndex { -1 }; // >= 0 => audio thread resets cursor to this playable index
+    std::atomic<int> midiScriptNextEditorLine { 0 };
+    std::atomic<int> midiScriptActiveEditorLine { -1 };
+    juce::int64 totalAudioSamples = 0;
+    juce::int64 lastChordTriggerSample = -1000000;
+    int lastChordPlayableIndex = 0;
     std::atomic<juce::int64> auditionRequest { 0 };
     std::atomic<juce::uint32> auditionSerial { 0 };
     juce::uint32 lastAuditionSerial = 0;

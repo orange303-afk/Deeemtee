@@ -224,6 +224,29 @@ void RenderManager::setPart (PartPtr newPart)
     trigger();
 }
 
+void RenderManager::setMidiScriptMode (bool enabled)
+{
+    {
+        const juce::ScopedLock sl (lock);
+        if (midiScriptMode == enabled)
+            return;
+        midiScriptMode = enabled;
+    }
+    publish();
+    trigger();
+}
+
+void RenderManager::setMidiScriptLines (std::vector<MidiScriptLine> lines)
+{
+    {
+        const juce::ScopedLock sl (lock);
+        midiScriptLines = std::move (lines);
+    }
+    prune();
+    publish();
+    trigger();
+}
+
 juce::String RenderManager::getLastError() const
 {
     const juce::ScopedLock sl (lock);
@@ -614,6 +637,141 @@ std::shared_ptr<const Clip> RenderManager::buildJob (const ResolvedNoteJob& job,
     return clip;
 }
 
+juce::String RenderManager::makeScriptKey (const juce::String& text, const RenderSettings& s,
+                                           const juce::String& globalVoice, double sr) const
+{
+    juce::String k;
+    k << "midi|" << globalVoice
+      << '|' << (int) s.engineMode
+      << '|' << (s.forcePitch ? 1 : 0)
+      << '|' << s.ratePercent
+      << '|' << (int) std::lround (s.formantShift * 10.0f)
+      << '|' << (int) std::lround (s.vibratoDepth)
+      << '|' << (int) std::lround (s.robotize * 100.0f)
+      << '|' << (int) std::lround (sr)
+      << '|' << text.trim().hashCode64();
+    return k;
+}
+
+RenderManager::ScriptClipEntry RenderManager::buildScriptLine (const juce::String& rawText, juce::String& error)
+{
+    ScriptClipEntry result;
+    const auto text = rawText.trim();
+    if (text.isEmpty())
+    {
+        error = "Empty line";
+        return result;
+    }
+
+    double sr = 44100.0;
+    RenderSettings s;
+    juce::String globalVoice;
+    {
+        const juce::ScopedLock sl (lock);
+        sr = sampleRate;
+        s = settings;
+        globalVoice = voice;
+    }
+
+    const bool needWorld = (s.engineMode == SynthEngineMode::vocalWorld)
+        || (s.engineMode == SynthEngineMode::autoEngine && ! isPolyphonicVoiceName (globalVoice));
+
+    auto speech = getOrAnalyse (globalVoice, text, s.ratePercent, sr, needWorld, error);
+    if (speech == nullptr)
+        return result;
+
+    SynthParams sp;
+    sp.engineMode = s.engineMode;
+    sp.speechMode = SpeechMode::speech; // natural length; duration is shaped live via MIDI gate/sustain
+    sp.forcePitch = s.forcePitch;
+    sp.midiNote = kNaturalNote;         // C4 base pitch; transposed live by incoming MIDI note
+    sp.glideFromMidiNote = -1;
+    sp.targetDurationSeconds = 0.0;
+    sp.formantShiftSemitones = (double) s.formantShift;
+    sp.formantLink = 0.0;               // applied dynamically in realtime for the pressed MIDI note
+    sp.vibratoDepthCents = (double) s.vibratoDepth;
+    sp.robotize = (double) s.robotize;
+    sp.sliceStart = 0.0;
+    sp.sliceEnd = 1.0;
+    sp.voiceNameHint = globalVoice;
+
+    juce::AudioBuffer<float> finalMono;
+    synthesizeVocal (*speech, sp, finalMono);
+
+    if (finalMono.getNumSamples() < 8)
+    {
+        error = "Synthesis produced silence";
+        return result;
+    }
+
+    audio::normalizeLoudness (finalMono, 0.19f, 0.68f);
+    audio::trimSilence (finalMono, 0.002f, sr);
+
+    const int nSamples = finalMono.getNumSamples();
+    if (nSamples < 8)
+    {
+        error = "Synthesis produced silence";
+        return result;
+    }
+
+    // Locate the best steady-vowel sustain region in the latter 65% of the phrase
+    // so holding a MIDI note in FIT mode can smoothly sustain the vowel until Note Off.
+    if (! speech->stretchWeight.empty() && nSamples > (int) (0.18 * sr))
+    {
+        const int numFrames = (int) speech->stretchWeight.size();
+        const int winFrames = juce::jmax (6, (int) std::lround (85.0 / juce::jmax (1.0, speech->framePeriodMs)));
+        if (numFrames > winFrames + 4)
+        {
+            const int startSearch = juce::jmax (0, (int) (numFrames * 0.35));
+            const int endSearch = juce::jmax (startSearch + 1, numFrames - winFrames - 2);
+            int bestF = -1;
+            float bestScore = 0.28f; // require a genuinely voiced/steady vowel
+
+            for (int f = startSearch; f < endSearch; ++f)
+            {
+                float sum = 0.0f;
+                for (int k = 0; k < winFrames; ++k)
+                    sum += speech->stretchWeight[(size_t) (f + k)];
+                const float avg = sum / (float) winFrames;
+                // Slightly prefer later vowels (closer to the end of the word)
+                const float posBias = 1.0f + 0.15f * ((float) (f - startSearch) / (float) juce::jmax (1, endSearch - startSearch));
+                if (avg * posBias > bestScore)
+                {
+                    bestScore = avg * posBias;
+                    bestF = f;
+                }
+            }
+
+            if (bestF >= 0)
+            {
+                const int s0 = (int) std::llround ((double) bestF / (double) numFrames * (double) nSamples);
+                const int s1 = (int) std::llround ((double) (bestF + winFrames) / (double) numFrames * (double) nSamples);
+                const int minLoop = (int) (0.045 * sr);
+                if (s1 - s0 >= minLoop && s0 >= (int) (0.10 * nSamples) && s1 <= (int) (0.94 * nSamples))
+                {
+                    result.sustainStartSample = s0;
+                    result.sustainEndSample = s1;
+                }
+            }
+        }
+    }
+
+    auto clip = std::make_shared<Clip>();
+    audio::monoToStereo (finalMono, clip->buffer);
+    audio::applyEdgeFades (clip->buffer, sr, 0.003);
+    clip->sampleRate = sr;
+    clip->waveform = audio::buildWaveformPreview (finalMono);
+
+    const int maxSamples = (int) (30.0 * sr);
+    if (clip->buffer.getNumSamples() > maxSamples)
+        clip->buffer.setSize (2, maxSamples, true, true, true);
+
+    result.clip = std::move (clip);
+    result.baseMidiNote = (double) kNaturalNote;
+    error.clear();
+    return result;
+}
+
 void RenderManager::run()
 {
 #if JUCE_WINDOWS
@@ -630,31 +788,102 @@ void RenderManager::run()
             break;
 
         std::vector<ResolvedNoteJob> todo;
+        struct PendingScriptJob { juce::String key; juce::String text; };
+        std::vector<PendingScriptJob> scriptTodo;
+        bool inScriptMode = false;
+
         {
             const juce::ScopedLock sl (lock);
-            if (part == nullptr)
+            inScriptMode = midiScriptMode;
+
+            if (inScriptMode)
+            {
+                std::set<juce::String> queuedKeys;
+                for (const auto& line : midiScriptLines)
+                {
+                    const auto trimmed = line.text.trim();
+                    if (trimmed.isEmpty())
+                        continue;
+                    const auto key = makeScriptKey (trimmed, settings, voice, sampleRate);
+                    if (scriptClips.find (key) == scriptClips.end() && queuedKeys.insert (key).second)
+                        scriptTodo.push_back ({ key, trimmed });
+                }
+                pending.store ((int) scriptTodo.size());
+            }
+            else if (part != nullptr)
+            {
+                const auto jobs = resolvePartJobs (*part, settings, voice, sampleRate, tempo);
+                std::set<juce::String> queuedKeys;
+
+                for (const auto& j : jobs)
+                {
+                    if (j.speakText.trim().isEmpty())
+                        continue;
+                    if (clips.find (j.cacheKey) == clips.end() && queuedKeys.insert (j.cacheKey).second)
+                        todo.push_back (j);
+                }
+
+                // Render the currently dragged/auditioned note FIRST for instant pitch feedback.
+                const auto prioId = priorityNoteId.load (std::memory_order_acquire);
+                if (prioId != 0 && todo.size() > 1)
+                {
+                    std::stable_partition (todo.begin(), todo.end(),
+                                           [prioId] (const ResolvedNoteJob& j) { return j.note.id == prioId; });
+                }
+
+                pending.store ((int) todo.size());
+            }
+            else
+            {
+                pending.store (0);
                 continue;
+            }
+        }
 
-            const auto jobs = resolvePartJobs (*part, settings, voice, sampleRate, tempo);
-            std::set<juce::String> queuedKeys;
-
-            for (const auto& j : jobs)
+        if (inScriptMode)
+        {
+            if (scriptTodo.empty())
             {
-                if (j.speakText.trim().isEmpty())
-                    continue;
-                if (clips.find (j.cacheKey) == clips.end() && queuedKeys.insert (j.cacheKey).second)
-                    todo.push_back (j);
+                pending.store (0);
+                continue;
             }
 
-            // Render the currently dragged/auditioned note FIRST for instant pitch feedback.
-            const auto prioId = priorityNoteId.load (std::memory_order_acquire);
-            if (prioId != 0 && todo.size() > 1)
+            busy.store (true);
+            for (const auto& sj : scriptTodo)
             {
-                std::stable_partition (todo.begin(), todo.end(),
-                                       [prioId] (const ResolvedNoteJob& j) { return j.note.id == prioId; });
+                if (threadShouldExit())
+                    break;
+
+                {
+                    const juce::ScopedLock sl (lock);
+                    if (! midiScriptMode)
+                        break;
+                    if (scriptClips.find (sj.key) != scriptClips.end())
+                    {
+                        pending.fetch_sub (1);
+                        continue;
+                    }
+                }
+
+                juce::String error;
+                auto entry = buildScriptLine (sj.text, error);
+
+                {
+                    const juce::ScopedLock sl (lock);
+                    if (entry.clip != nullptr)
+                        scriptClips[sj.key] = std::move (entry);
+                    else if (error.isNotEmpty())
+                        lastError = error;
+                }
+
+                pending.fetch_sub (1);
+                publish();
             }
 
-            pending.store ((int) todo.size());
+            busy.store (false);
+            if (! threadShouldExit())
+                publish();
+            continue;
         }
 
         if (todo.empty())
@@ -729,6 +958,7 @@ void RenderManager::run()
 void RenderManager::publish()
 {
     PartPtr currentPart;
+    std::vector<MidiScriptLine> currentScript;
     RenderSettings s;
     juce::String globalVoice;
     double sr = 44100.0, bpm = 120.0;
@@ -736,19 +966,20 @@ void RenderManager::publish()
     {
         const juce::ScopedLock sl (lock);
         currentPart = part;
+        currentScript = midiScriptLines;
         s = settings;
         globalVoice = voice;
         sr = sampleRate;
         bpm = tempo;
     }
 
-    if (currentPart == nullptr)
-        return;
-
-    const auto jobs = resolvePartJobs (*currentPart, s, globalVoice, sr, bpm);
+    std::vector<ResolvedNoteJob> jobs;
+    if (currentPart != nullptr)
+        jobs = resolvePartJobs (*currentPart, s, globalVoice, sr, bpm);
 
     auto* next = new PlaybackPlan();
     next->notes.reserve (jobs.size());
+    next->scriptLines.reserve (currentScript.size());
 
     {
         const juce::ScopedLock sl (lock);
@@ -772,6 +1003,29 @@ void RenderManager::publish()
             }
 
             next->notes.push_back (std::move (pn));
+        }
+
+        for (const auto& line : currentScript)
+        {
+            const auto trimmed = line.text.trim();
+            if (trimmed.isEmpty())
+                continue;
+
+            PlanScriptLine pl;
+            pl.lineIndex = line.lineIndex;
+            pl.hasText = true;
+
+            const auto key = makeScriptKey (trimmed, s, globalVoice, sr);
+            auto it = scriptClips.find (key);
+            if (it != scriptClips.end())
+            {
+                pl.clip = it->second.clip;
+                pl.sustainStartSample = it->second.sustainStartSample;
+                pl.sustainEndSample = it->second.sustainEndSample;
+                pl.baseMidiNote = it->second.baseMidiNote;
+            }
+
+            next->scriptLines.push_back (std::move (pl));
         }
     }
 
@@ -811,6 +1065,26 @@ void RenderManager::prune()
             it = clips.erase (it);
         else
             ++it;
+    }
+
+    constexpr size_t kMaxScriptClips = 256;
+    if (scriptClips.size() > kMaxScriptClips)
+    {
+        std::set<juce::String> keepScript;
+        for (const auto& line : midiScriptLines)
+        {
+            const auto trimmed = line.text.trim();
+            if (trimmed.isNotEmpty())
+                keepScript.insert (makeScriptKey (trimmed, settings, voice, sampleRate));
+        }
+
+        for (auto it = scriptClips.begin(); it != scriptClips.end() && scriptClips.size() > kMaxScriptClips;)
+        {
+            if (keepScript.count (it->first) == 0)
+                it = scriptClips.erase (it);
+            else
+                ++it;
+        }
     }
 }
 
@@ -914,15 +1188,69 @@ std::shared_ptr<const Clip> RenderManager::renderNow (const PhraseNote& note)
 
 void RenderManager::ensureAllRendered()
 {
+    bool inScriptMode = false;
+    std::vector<MidiScriptLine> scriptCopy;
+    RenderSettings s;
+    juce::String globalVoice;
+    double sr = 44100.0;
     std::vector<ResolvedNoteJob> jobs;
     {
         const juce::ScopedLock sl (lock);
-        if (part == nullptr)
-            return;
-        jobs = resolvePartJobs (*part, settings, voice, sampleRate, tempo);
+        inScriptMode = midiScriptMode;
+        if (inScriptMode)
+        {
+            scriptCopy = midiScriptLines;
+            s = settings;
+            globalVoice = voice;
+            sr = sampleRate;
+        }
+        else
+        {
+            if (part == nullptr)
+                return;
+            jobs = resolvePartJobs (*part, settings, voice, sampleRate, tempo);
+        }
     }
 
     bool anyRendered = false;
+
+    if (inScriptMode)
+    {
+        for (const auto& line : scriptCopy)
+        {
+            const auto trimmed = line.text.trim();
+            if (trimmed.isEmpty())
+                continue;
+
+            const auto key = makeScriptKey (trimmed, s, globalVoice, sr);
+            bool alreadyCached = false;
+            {
+                const juce::ScopedLock sl (lock);
+                alreadyCached = (scriptClips.find (key) != scriptClips.end());
+            }
+            if (alreadyCached)
+                continue;
+
+            juce::String error;
+            auto entry = buildScriptLine (trimmed, error);
+            {
+                const juce::ScopedLock sl (lock);
+                if (entry.clip != nullptr)
+                {
+                    scriptClips[key] = std::move (entry);
+                    anyRendered = true;
+                }
+                else if (error.isNotEmpty())
+                {
+                    lastError = error;
+                }
+            }
+        }
+
+        if (anyRendered)
+            publish();
+        return;
+    }
     for (const auto& j : jobs)
     {
         if (j.speakText.trim().isEmpty())

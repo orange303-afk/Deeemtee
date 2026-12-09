@@ -4,6 +4,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 
 #include "HardwareLookAndFeel.h"
+#include "MidiTextEditor.h"
 #include "PianoRoll.h"
 #include "PluginProcessor.h"
 
@@ -34,6 +35,7 @@ private:
     void timerCallback() override;
     void refreshVoices();
     void refreshPresets();
+    void updateInputModeUi (bool grabFocus = false);
     void configureRotaryKnob (juce::Slider& slider, juce::Colour capColour,
                               double defaultVal, const juce::String& suffix,
                               const juce::String& tooltip);
@@ -42,6 +44,7 @@ private:
 
     HardwareLookAndFeel lookAndFeel;
     PianoRoll pianoRoll;
+    MidiTextEditor midiTextEditor;
 
     // Embedded clean NanoBanana chassis layers
     juce::Image chassisTopImage, bezelLeftImage, bezelRightImage, bezelBottomImage;

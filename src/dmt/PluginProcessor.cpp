@@ -191,6 +191,9 @@ DeeemteeProcessor::DeeemteeProcessor()
     gainParam = apvts.getRawParameterValue ("gain");
     playModeParam = apvts.getRawParameterValue ("playMode");
     widthParam = apvts.getRawParameterValue ("width");
+    modeParam = apvts.getRawParameterValue ("mode");
+    engineParam = apvts.getRawParameterValue ("engine");
+    formantLinkParam = apvts.getRawParameterValue ("formantLink");
 
     syncAllRenderSettings();
     loadDefaultPreset();
@@ -571,14 +574,138 @@ void DeeemteeProcessor::timerCallback()
     }
 }
 
+void DeeemteeProcessor::setMidiScriptMode (bool enabled)
+{
+    const bool prev = midiScriptMode.exchange (enabled, std::memory_order_acq_rel);
+    if (prev == enabled)
+        return;
+
+    if (enabled)
+        midiCaptureEnabled.store (false, std::memory_order_release);
+
+    renderer.setMidiScriptMode (enabled);
+    if (enabled)
+        syncMidiScriptToRenderer();
+}
+
+juce::String DeeemteeProcessor::getMidiScriptText() const
+{
+    const juce::ScopedLock sl (midiScriptLock);
+    return midiScriptText;
+}
+
+void DeeemteeProcessor::setMidiScriptText (const juce::String& text)
+{
+    {
+        const juce::ScopedLock sl (midiScriptLock);
+        if (midiScriptText == text)
+            return;
+        midiScriptText = text;
+    }
+    syncMidiScriptToRenderer();
+}
+
+void DeeemteeProcessor::syncMidiScriptToRenderer()
+{
+    juce::String textCopy;
+    {
+        const juce::ScopedLock sl (midiScriptLock);
+        textCopy = midiScriptText;
+    }
+
+    std::vector<MidiScriptLine> lines;
+    auto rawLines = juce::StringArray::fromLines (textCopy);
+    for (int i = 0; i < rawLines.size(); ++i)
+    {
+        const auto trimmed = rawLines[i].trim();
+        if (trimmed.isNotEmpty())
+            lines.push_back ({ i, trimmed });
+    }
+
+    if (lines.empty())
+    {
+        midiScriptNextEditorLine.store (0, std::memory_order_release);
+        midiScriptActiveEditorLine.store (-1, std::memory_order_release);
+    }
+
+    renderer.setMidiScriptLines (std::move (lines));
+}
+
+void DeeemteeProcessor::setMidiScriptCursorToEditorLine (int editorLineIndex)
+{
+    juce::String textCopy;
+    {
+        const juce::ScopedLock sl (midiScriptLock);
+        textCopy = midiScriptText;
+    }
+
+    auto rawLines = juce::StringArray::fromLines (textCopy);
+    int playableIdx = 0;
+    int targetPlayable = 0;
+    int targetEditorLine = 0;
+    bool found = false;
+
+    for (int i = 0; i < rawLines.size(); ++i)
+    {
+        if (rawLines[i].trim().isEmpty())
+            continue;
+
+        if (! found && i >= editorLineIndex)
+        {
+            targetPlayable = playableIdx;
+            targetEditorLine = i;
+            found = true;
+            break;
+        }
+        ++playableIdx;
+    }
+
+    if (! found)
+    {
+        targetPlayable = 0;
+        for (int i = 0; i < rawLines.size(); ++i)
+        {
+            if (rawLines[i].trim().isNotEmpty())
+            {
+                targetEditorLine = i;
+                break;
+            }
+        }
+    }
+
+    midiScriptJumpIndex.store (targetPlayable, std::memory_order_release);
+    midiScriptNextEditorLine.store (targetEditorLine, std::memory_order_release);
+}
+
+void DeeemteeProcessor::resetMidiScriptCursor() noexcept
+{
+    midiScriptJumpIndex.store (0, std::memory_order_release);
+}
+
 void DeeemteeProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     for (auto& v : voices)
         v = Voice {};
 
+    const int scratchInCap = juce::jmax (8192, samplesPerBlock + 8192);
+    const int scratchOutCap = juce::jmax (4096, samplesPerBlock + 512);
+    for (auto& mv : midiVoices)
+    {
+        mv.active = false;
+        mv.noteHeld = false;
+        mv.releasing = false;
+        mv.clip = nullptr;
+        mv.planGen = 0;
+        mv.blockStartOffset = 0;
+        mv.stretch.presetCheaper (1, (float) juce::jmax (8000.0, sampleRate), false);
+        mv.scratchIn.assign ((size_t) scratchInCap, 0.0f);
+        mv.scratchOut.assign ((size_t) scratchOutCap, 0.0f);
+    }
+
     fxRack.prepare (sampleRate, samplesPerBlock);
     renderer.setSampleRate (sampleRate);
     renderer.setPart (part.getSnapshot());
+    syncMidiScriptToRenderer();
 
     outputGain.reset (sampleRate, 0.02);
     outputGain.setCurrentAndTargetValue (
@@ -590,12 +717,22 @@ void DeeemteeProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     wasPlaying = false;
     pendingAuditionNoteId = 0;
     pendingAuditionTimeoutBlocks = 0;
+    totalAudioSamples = 0;
+    lastChordTriggerSample = -1000000;
 }
 
 void DeeemteeProcessor::releaseResources()
 {
     for (auto& v : voices)
         v = Voice {};
+    for (auto& mv : midiVoices)
+    {
+        mv.active = false;
+        mv.noteHeld = false;
+        mv.releasing = false;
+        mv.clip = nullptr;
+        mv.planGen = 0;
+    }
     fxRack.reset();
 }
 
@@ -719,6 +856,240 @@ void DeeemteeProcessor::startVoice (juce::AudioBuffer<float>& out, const PlanNot
     }
 }
 
+void DeeemteeProcessor::releaseMidiLiveVoice (MidiLiveVoice& v, double sr) noexcept
+{
+    if (! v.active)
+        return;
+    v.noteHeld = false;
+    if (! v.releasing)
+    {
+        v.releasing = true;
+        const int releaseSamples = juce::jmax (32, (int) (0.020 * sr));
+        v.releaseStep = v.env / (float) releaseSamples;
+    }
+}
+
+void DeeemteeProcessor::releaseAllMidiLiveVoices (double sr) noexcept
+{
+    for (auto& mv : midiVoices)
+        if (mv.active)
+            releaseMidiLiveVoice (mv, sr);
+}
+
+void DeeemteeProcessor::startMidiLiveVoice (juce::AudioBuffer<float>&, const PlanScriptLine& line,
+                                            juce::uint64 planGen, int startInBlock, int midiNote,
+                                            float velocity, double sr)
+{
+    if (line.clip == nullptr || line.clip->buffer.getNumSamples() < 8)
+        return;
+
+    // Pick a free voice slot, or steal the oldest releasing/active voice.
+    int slot = -1;
+    for (int i = 0; i < kMaxMidiVoices; ++i)
+    {
+        if (! midiVoices[(size_t) i].active)
+        {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0)
+    {
+        juce::uint64 oldestOrder = std::numeric_limits<juce::uint64>::max();
+        for (int i = 0; i < kMaxMidiVoices; ++i)
+        {
+            const auto& mv = midiVoices[(size_t) i];
+            const juce::uint64 score = mv.releasing ? mv.startOrder : (mv.startOrder + (1ULL << 50));
+            if (score < oldestOrder)
+            {
+                oldestOrder = score;
+                slot = i;
+            }
+        }
+    }
+    if (slot < 0)
+        slot = 0;
+
+    auto& v = midiVoices[(size_t) slot];
+    v.active = true;
+    v.noteHeld = true;
+    v.releasing = false;
+    v.midiNote = midiNote;
+    v.editorLineIndex = line.lineIndex;
+    v.blockStartOffset = startInBlock;
+    v.clip = line.clip.get();
+    v.planGen = planGen;
+    v.startOrder = ++midiVoiceOrderCounter;
+    v.gain = juce::jlimit (0.05f, 1.0f, velocity);
+    v.env = 1.0f;
+    v.releaseStep = 0.0f;
+    v.sustainStart = line.sustainStartSample;
+    v.sustainEnd = line.sustainEndSample;
+    v.emittedSamples = 0;
+
+    const double transposeSemis = juce::jlimit (-24.0, 24.0, (double) midiNote - line.baseMidiNote);
+    const auto eng = (SynthEngineMode) juce::roundToInt (engineParam != nullptr ? engineParam->load() : 0.0f);
+    v.useVarispeed = (eng == SynthEngineMode::samplerVarispeed);
+
+    if (v.useVarispeed)
+    {
+        v.readPos = 0.0;
+        v.varispeedRatio = std::pow (2.0, transposeSemis / 12.0);
+    }
+    else
+    {
+        const float fLink = formantLinkParam != nullptr ? formantLinkParam->load() * 0.01f : 0.0f;
+        const float formantSemis = (float) juce::jlimit (-18.0, 18.0, (double) fLink * transposeSemis);
+
+        v.stretch.setTransposeSemitones ((float) transposeSemis);
+        v.stretch.setFormantSemitones (formantSemis, /*compensatePitch=*/ true);
+
+        const int clipLen = v.clip->buffer.getNumSamples();
+        const int seekLen = juce::jmin ((int) v.scratchIn.size(), v.stretch.outputSeekLength (1.0f));
+        const int copyN = juce::jmin (seekLen, clipLen);
+        const auto* src = v.clip->buffer.getReadPointer (0);
+
+        if (copyN > 0)
+            std::memcpy (v.scratchIn.data(), src, (size_t) copyN * sizeof (float));
+        if (seekLen > copyN)
+            std::fill (v.scratchIn.begin() + copyN, v.scratchIn.begin() + seekLen, 0.0f);
+
+        const float* inPtrs[1] = { v.scratchIn.data() };
+        v.stretch.outputSeek (inPtrs, seekLen);
+        v.stretchReadPos = copyN;
+    }
+
+    juce::ignoreUnused (sr);
+}
+
+void DeeemteeProcessor::mixMidiLiveVoice (juce::AudioBuffer<float>& out, int startInBlock,
+                                          MidiLiveVoice& v, SpeechMode speechMode, double sr)
+{
+    if (! v.active || v.clip == nullptr)
+        return;
+
+    const int totalOut = out.getNumSamples() - startInBlock;
+    if (totalOut <= 0)
+        return;
+
+    const auto* src = v.clip->buffer.getReadPointer (0);
+    const int clipLen = v.clip->buffer.getNumSamples();
+    if (clipLen < 4)
+    {
+        v.active = false;
+        return;
+    }
+
+    const bool canSustain = (speechMode == SpeechMode::fit) && v.noteHeld && ! v.releasing
+        && v.sustainStart >= 0 && v.sustainEnd > v.sustainStart + 256 && v.sustainEnd <= clipLen;
+    const int xfadeLen = canSustain ? juce::jmin (256, (v.sustainEnd - v.sustainStart) / 4) : 0;
+
+    if (v.useVarispeed)
+    {
+        const int numCh = out.getNumChannels();
+        for (int i = 0; i < totalOut; ++i)
+        {
+            if (canSustain && v.readPos >= (double) v.sustainEnd)
+                v.readPos = (double) v.sustainStart + std::fmod (v.readPos - (double) v.sustainStart,
+                                                                 (double) (v.sustainEnd - v.sustainStart));
+
+            const int idx = (int) v.readPos;
+            if (idx >= clipLen - 1)
+            {
+                v.active = false;
+                break;
+            }
+
+            const float frac = (float) (v.readPos - (double) idx);
+            float sample = src[idx] * (1.0f - frac) + src[idx + 1] * frac;
+
+            // Smooth crossfade near the sustain loop boundary
+            if (canSustain && xfadeLen > 0 && idx >= v.sustainEnd - xfadeLen)
+            {
+                const float t = (float) (v.readPos - (double) (v.sustainEnd - xfadeLen)) / (float) xfadeLen;
+                const int wrapIdx = juce::jlimit (0, clipLen - 2, v.sustainStart + (idx - (v.sustainEnd - xfadeLen)));
+                const float wrapSample = src[wrapIdx] * (1.0f - frac) + src[wrapIdx + 1] * frac;
+                sample = sample * (1.0f - t) + wrapSample * t;
+            }
+
+            if (v.releasing)
+            {
+                v.env -= v.releaseStep;
+                if (v.env <= 0.0f)
+                {
+                    v.env = 0.0f;
+                    v.active = false;
+                    break;
+                }
+            }
+
+            const float outSample = sample * v.gain * v.env;
+            for (int ch = 0; ch < numCh; ++ch)
+                out.addSample (ch, startInBlock + i, outSample);
+
+            v.readPos += v.varispeedRatio;
+        }
+        return;
+    }
+
+    // Signalsmith Stretch real-time pitch shifting (zero-allocation, pre-allocated scratch buffers)
+    const int count = juce::jmin (totalOut, juce::jmin ((int) v.scratchIn.size(), (int) v.scratchOut.size()));
+    if (count <= 0)
+        return;
+
+    for (int i = 0; i < count; ++i)
+    {
+        if (canSustain && v.stretchReadPos >= v.sustainEnd)
+            v.stretchReadPos = v.sustainStart;
+
+        float s = 0.0f;
+        if (v.stretchReadPos < clipLen)
+        {
+            s = src[v.stretchReadPos];
+            if (canSustain && xfadeLen > 0 && v.stretchReadPos >= v.sustainEnd - xfadeLen)
+            {
+                const int d = v.stretchReadPos - (v.sustainEnd - xfadeLen);
+                const float t = (float) d / (float) xfadeLen;
+                const int wrapIdx = juce::jlimit (0, clipLen - 1, v.sustainStart + d);
+                s = s * (1.0f - t) + src[wrapIdx] * t;
+            }
+            ++v.stretchReadPos;
+        }
+        v.scratchIn[(size_t) i] = s;
+    }
+
+    const float* inPtrs[1] = { v.scratchIn.data() };
+    float* outPtrs[1] = { v.scratchOut.data() };
+    v.stretch.process (inPtrs, count, outPtrs, count);
+
+    const int numCh = out.getNumChannels();
+    for (int i = 0; i < count; ++i)
+    {
+        if (v.releasing)
+        {
+            v.env -= v.releaseStep;
+            if (v.env <= 0.0f)
+            {
+                v.env = 0.0f;
+                v.active = false;
+                break;
+            }
+        }
+
+        const float raw = v.scratchOut[(size_t) i];
+        const float outSample = (std::isfinite (raw) ? raw : 0.0f) * v.gain * v.env;
+        for (int ch = 0; ch < numCh; ++ch)
+            out.addSample (ch, startInBlock + i, outSample);
+
+        ++v.emittedSamples;
+        if (! canSustain && v.emittedSamples >= clipLen + (int) (0.025 * sr))
+        {
+            v.active = false;
+            break;
+        }
+    }
+}
+
 void DeeemteeProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
     juce::ScopedNoDenormals noDenormals;
@@ -794,15 +1165,31 @@ void DeeemteeProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     outputGain.setTargetValue (juce::Decibels::decibelsToGain (gainParam != nullptr ? gainParam->load() : 0.0f));
 
     // Offline export: synchronously render any missing clips before scheduling.
+    const bool inMidiScriptMode = midiScriptMode.load (std::memory_order_acquire);
+
     if (isNonRealtime() && plan != nullptr)
     {
         bool missing = false;
-        for (auto& n : plan->notes)
+        if (inMidiScriptMode)
         {
-            if (n.hasText && n.clip == nullptr)
+            for (auto& sl : plan->scriptLines)
             {
-                missing = true;
-                break;
+                if (sl.hasText && sl.clip == nullptr)
+                {
+                    missing = true;
+                    break;
+                }
+            }
+        }
+        else
+        {
+            for (auto& n : plan->notes)
+            {
+                if (n.hasText && n.clip == nullptr)
+                {
+                    missing = true;
+                    break;
+                }
             }
         }
 
@@ -814,6 +1201,178 @@ void DeeemteeProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     }
 
     const juce::uint64 currentPlanGen = plan != nullptr ? plan->generation : 0;
+
+    // ---- Alternative MIDI Script Mode: external MIDI triggers text lines in order ----
+    if (inMidiScriptMode)
+    {
+        // Apply any manual cursor jump requested from UI click
+        const int jumpReq = midiScriptJumpIndex.exchange (-1, std::memory_order_acq_rel);
+        if (jumpReq >= 0)
+        {
+            midiScriptCursor = jumpReq;
+            lastChordTriggerSample = -1000000;
+        }
+
+        // Auto-reset line counter when DAW transport restarts near bar 1 or rewinds
+        if (playing)
+        {
+            const bool startedNearZero = (! wasPlaying && ppq < 0.25);
+            const bool rewound = (wasPlaying && lastSpb > 0.0 && ppq < lastPpq - 0.05 && ppq < 0.25);
+            if (startedNearZero || rewound)
+            {
+                midiScriptCursor = 0;
+                lastChordTriggerSample = -1000000;
+                releaseAllMidiLiveVoices (sr);
+            }
+            lastPpq = ppq;
+            lastSpb = spb;
+            lastBlockSize = numSamples;
+            wasPlaying = true;
+        }
+        else
+        {
+            if (wasPlaying)
+                releaseAllMidiLiveVoices (sr);
+            wasPlaying = false;
+        }
+
+        const auto speechMode = (SpeechMode) juce::roundToInt (modeParam != nullptr ? modeParam->load() : 1.0f);
+        const auto playMode = (VoicePlayMode) juce::roundToInt (playModeParam != nullptr ? playModeParam->load() : 0.0f);
+        const juce::int64 chordWindowSamples = (juce::int64) std::llround (0.020 * sr);
+
+        const int numLines = plan != nullptr ? (int) plan->scriptLines.size() : 0;
+        if (numLines > 0 && midiScriptCursor >= numLines)
+            midiScriptCursor = 0;
+
+        if (! midi.isEmpty())
+        {
+            for (const auto metadata : midi)
+            {
+                const auto msg = metadata.getMessage();
+                const int samplePos = juce::jlimit (0, numSamples - 1, metadata.samplePosition);
+
+                if (msg.isNoteOn())
+                {
+                    if (plan != nullptr && numLines > 0)
+                    {
+                        const juce::int64 eventSample = totalAudioSamples + (juce::int64) samplePos;
+                        int playableIdx = 0;
+                        const bool sameChord = (eventSample - lastChordTriggerSample) <= chordWindowSamples
+                                            && lastChordPlayableIndex >= 0
+                                            && lastChordPlayableIndex < numLines;
+
+                        if (sameChord)
+                        {
+                            playableIdx = lastChordPlayableIndex;
+                        }
+                        else
+                        {
+                            playableIdx = midiScriptCursor % numLines;
+                            lastChordPlayableIndex = playableIdx;
+                            lastChordTriggerSample = eventSample;
+                            midiScriptCursor = (playableIdx + 1) % numLines;
+
+                            if (playMode == VoicePlayMode::mono || playMode == VoicePlayMode::legato)
+                                releaseAllMidiLiveVoices (sr);
+                        }
+
+                        const auto& scriptLine = plan->scriptLines[(size_t) playableIdx];
+                        midiScriptActiveEditorLine.store (scriptLine.lineIndex, std::memory_order_release);
+                        midiScriptNextEditorLine.store (
+                            plan->scriptLines[(size_t) (midiScriptCursor % numLines)].lineIndex,
+                            std::memory_order_release);
+
+                        if (scriptLine.clip != nullptr)
+                        {
+                            startMidiLiveVoice (buffer, scriptLine, currentPlanGen,
+                                                samplePos, msg.getNoteNumber(),
+                                                msg.getFloatVelocity(), sr);
+                        }
+                    }
+                }
+                else if (msg.isNoteOff())
+                {
+                    if (speechMode != SpeechMode::speech)
+                    {
+                        const int nn = msg.getNoteNumber();
+                        for (auto& mv : midiVoices)
+                        {
+                            if (mv.active && mv.noteHeld && mv.midiNote == nn)
+                                releaseMidiLiveVoice (mv, sr);
+                        }
+                    }
+                }
+                else if (msg.isAllNotesOff() || msg.isAllSoundOff())
+                {
+                    releaseAllMidiLiveVoices (sr);
+                }
+            }
+        }
+        midi.clear();
+
+        // Update next-line indicator even when idle
+        if (plan != nullptr && numLines > 0)
+        {
+            midiScriptNextEditorLine.store (
+                plan->scriptLines[(size_t) (midiScriptCursor % numLines)].lineIndex,
+                std::memory_order_release);
+        }
+
+        // Mix active live MIDI voices
+        bool anyLiveActive = false;
+        for (auto& mv : midiVoices)
+        {
+            if (mv.active)
+            {
+                const int offset = mv.blockStartOffset;
+                mv.blockStartOffset = 0;
+                mixMidiLiveVoice (buffer, offset, mv, speechMode, sr);
+                if (mv.active)
+                    anyLiveActive = true;
+            }
+        }
+        if (! anyLiveActive)
+            midiScriptActiveEditorLine.store (-1, std::memory_order_release);
+
+        // Also let any fading Piano Roll voices finish cleanly after mode switch
+        for (auto& v : voices)
+            if (v.active)
+                mixVoice (buffer, 0, v);
+
+        // Real-time vocal polish (EQ + Warmth + Stereo Doubler) + gain + metering
+        FxParams fx;
+        fx.stereoWidth = widthParam != nullptr ? widthParam->load() * 0.01f : 0.15f;
+        fx.warmthDrive = 0.12f;
+        fxRack.process (buffer, fx);
+
+        outputGain.applyGain (buffer, numSamples);
+
+        double blockEnergy = 0.0;
+        for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+        {
+            auto* d = buffer.getWritePointer (ch);
+            for (int i = 0; i < numSamples; ++i)
+            {
+                d[i] = softClip (d[i]);
+                blockEnergy += (double) d[i] * (double) d[i];
+            }
+        }
+
+        const float blockRms = (float) std::sqrt (blockEnergy / (double) juce::jmax (1, numSamples * buffer.getNumChannels()));
+        outputMeterLevel.store (juce::jlimit (0.0f, 1.5f, blockRms * 2.2f), std::memory_order_relaxed);
+
+        juce::uint64 minGen = currentPlanGen;
+        for (const auto& mv : midiVoices)
+            if (mv.active && mv.planGen > 0 && (minGen == 0 || mv.planGen < minGen))
+                minGen = mv.planGen;
+        for (const auto& v : voices)
+            if (v.active && v.planGen > 0 && (minGen == 0 || v.planGen < minGen))
+                minGen = v.planGen;
+
+        renderer.reportAudioProgress (minGen);
+        totalAudioSamples += numSamples;
+        return;
+    }
 
     struct PendingStart
     {
@@ -1047,8 +1606,12 @@ void DeeemteeProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     for (const auto& v : voices)
         if (v.active && v.planGen > 0 && (minGen == 0 || v.planGen < minGen))
             minGen = v.planGen;
+    for (const auto& mv : midiVoices)
+        if (mv.active && mv.planGen > 0 && (minGen == 0 || mv.planGen < minGen))
+            minGen = mv.planGen;
 
     renderer.reportAudioProgress (minGen);
+    totalAudioSamples += numSamples;
 }
 
 juce::ValueTree DeeemteeProcessor::createStateTree()
@@ -1056,6 +1619,8 @@ juce::ValueTree DeeemteeProcessor::createStateTree()
     auto state = apvts.copyState();
     state.setProperty ("voice", voiceId, nullptr);
     state.setProperty ("engineName", getEngineName(), nullptr);
+    state.setProperty ("midiScriptMode", isMidiScriptMode(), nullptr);
+    state.setProperty ("midiScriptText", getMidiScriptText(), nullptr);
     if (currentPresetName.isNotEmpty())
         state.setProperty ("presetName", currentPresetName, nullptr);
 
@@ -1152,6 +1717,15 @@ bool DeeemteeProcessor::applyStateTree (const juce::ValueTree& state)
     const double tempo = hostTempo.load();
     if (tempo > 20.0)
         renderer.setTempo (tempo);
+
+    const bool savedScriptMode = (bool) state.getProperty ("midiScriptMode", false);
+    const auto savedScriptText = state.getProperty ("midiScriptText", "").toString();
+    setMidiScriptText (savedScriptText);
+    setMidiScriptMode (savedScriptMode);
+    resetMidiScriptCursor();
+
+    if (onMidiScriptChanged != nullptr)
+        onMidiScriptChanged();
 
     return true;
 }

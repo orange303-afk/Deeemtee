@@ -77,6 +77,13 @@ enum class VoicePlayMode
     legato = 2
 };
 
+/** One line of text in MIDI Script mode (one line = one playable phrase). */
+struct MidiScriptLine
+{
+    int lineIndex = 0; // 0-based line number in the text editor
+    juce::String text;
+};
+
 /** Pitch a note is sung at without any processing: C4. */
 constexpr int kNaturalNote = 60;
 
