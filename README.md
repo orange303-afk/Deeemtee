@@ -1,145 +1,72 @@
 # Deeemtee
 
-Речевой синтезатор как инструмент: встроенный piano roll, в каждой ноте — фраза,
-которая произносится на высоте этой ноты и стартует по транспорту DAW.
-Звуковая цель — роботизированная ритмичная речь в духе Shpongle,
-*Divine Moments of Truth*.
+A synthetic speech & vocal instrument plugin (**VST3 / AU / Standalone**) for **Windows** and **macOS Universal** (`arm64` + `x86_64`). Built around classic MacinTalk-style voices, a built-in Piano Roll, a live **MIDI Script Mode**, and a **WORLD + Signalsmith Stretch** vocal resynthesis engine inspired by *Divine Moments of Truth*.
 
-Плагин: **VST3 + Standalone (Windows)**, код общий, AU/macOS — следующий шаг.
+## Features
 
-## Что уже работает
+- **Two Input Modes:**
+  - **Piano Roll Mode:** Create, drag, resize, transpose, and type phrases or hyphen-linked syllables (`di-`, `vi-`, `ne`) directly onto notes synchronized to the DAW transport. Supports `.mid` drag-and-drop import and live **REC MIDI** capture.
+  - **MIDI Script Mode (`MIDI` button):** Switches the screen to a retro CRT text editor with a blinking `_` cursor (one line = one phrase). Incoming MIDI notes or chords from a keyboard or external DAW Piano Roll trigger lines in sequence, pitched to the played notes with gate/sustain control (`CHOP`, `FIT`, `SPEECH`).
+- **Synthesis Engines (`AUTO`, `WORLD`, `POLY`, `SMPL`):**
+  - **WORLD Vocoder:** Pitch-locked resynthesis (`FORCE NOTE`) or natural melody (`NATURAL`), formant shifting, formant-to-pitch link, delayed vibrato, robotize, and legato pitch glide.
+  - **Signalsmith Stretch:** Phase-locked polyphonic/FX pitch & time stretching for polyphonic voices and real-time MIDI Script playback.
+  - **Sampler Varispeed:** Classic zero-latency varispeed resampling.
+- **Speech Modes (`SPEECH`, `FIT`, `CHOP`):**
+  - `SPEECH` — plays each phrase at its natural length (one-shot in MIDI Script mode).
+  - `FIT` — vowel-aware stretching to match note duration (or sustains the steady vowel while held in MIDI Script mode).
+  - `CHOP` — gates/chops cleanly at note off.
+- **Speech Engines:**
+  - **Windows:** SAPI 5 (`SapiEngine`) — works with any installed SAPI 5 voices, including classic MacinTalk voices via the separate **WinTalker SAPI5** installer (Bad News, Good News, Cellos, Pipe Organ, Bells, Zarvox, Trinoids, etc.).
+  - **macOS:** Native `say` / MacinTalk speech synthesis (`MacSpeechEngine`).
+- **Vocal Polish & Presets:** Built-in EQ, warmth saturation, stereo doubler (`WIDTH`), and `.dmtpreset` preset management.
+- **Real-time Safe:** All TTS and resynthesis run on a background worker thread (`RenderManager`) with a 2-level cache; `processBlock` never allocates or blocks.
 
-- Piano roll как главное окно: создание ноты кликом, перетаскивание, изменение длины,
-  текст на ноте, редактирование фразы двойным кликом, удаление, undo/redo, зум и скролл.
-- Синтез речи через **SAPI 5**: любые установленные голоса. Классические MacinTalk
-  (Bad News, Good News, Cellos, Pipe Organ, Bells, Zarvox, …) ставятся отдельным
-  установщиком **WinTalker SAPI5** и сразу видны в списке голосов.
-- «Поющие» голоса MacinTalk (Bad News, Good News, Cellos, Pipe Organ, Bells) — основной
-  материал: они произносят любой текст на своей мелодике, а высота ноты переносит
-  всю мелодию целиком.
-- Фоновый рендер: TTS выполняется в отдельном потоке, аудиопоток только читает готовые
-  буферы. Устаревшие рендеры отбрасываются, редактор можно закрывать.
-- Транспорт: старт/стоп, перемотка, цикл, смена темпа, запуск с середины фразы,
-  офлайн-экспорт (в non-realtime фразы рендерятся синхронно).
-- Два режима: **Speech** (фраза звучит своей длиной) и **Fit** (фраза растягивается
-  под длину ноты, WSOLA без изменения высоты).
-- Высота ноты: режим **Force note** (по умолчанию) — из фразы извлекается f0,
-  и голос пересинтезируется точно на частоте ноты (TD-PSOLA), поэтому встроенная
-  мелодия «поющих» голосов (Cellos, Bad News, Good News) не звучит: голос поёт
-  строго по нотам. Режим **Natural** оставляет родную интонацию голоса и только
-  транспонирует его.
-- Длинные ноты: голос заранее замедляется через SAPI rate (до −40%), чтобы растягивать
-  как можно меньше, а остаток подгоняется PSOLA — без «стретча» и треска.
-  Очень короткие ноты обрезаются по слоту, а не сжимаются в пулемёт.
-- Согласные (непериодические участки) не проходят через PSOLA: они ресемплируются
-  по той же карте времени, поэтому при растяжении нет «металла» и смазывания шумов.
-- Пресеты: кнопка `Demo part` — партия с ритмичным статтером.
+## Installation
 
-## Сборка
+Pre-built binaries are available on the [Releases](https://github.com/orange303-afk/Deeemtee/releases) page:
 
-Нужны CMake 3.22+, Visual Studio 2022/2026 (C++ x64), Windows SDK.
+- **macOS Universal (`Deeemtee-<version>-macOS-Universal.pkg`):** Installs `Deeemtee.vst3` (`/Library/Audio/Plug-Ins/VST3`), `Deeemtee.component` (`/Library/Audio/Plug-Ins/Components`), and `Deeemtee.app` (`/Applications`). Includes a `postinstall` script that automatically clears `com.apple.quarantine` attributes from the freshly installed bundles and refreshes `AudioComponentRegistrar`.
+  *(If macOS Gatekeeper warns when opening an unsigned `.pkg` downloaded from the internet, right-click the `.pkg` → **Open**, or allow it in **System Settings → Privacy & Security**.)*
+- **Windows x64 (`Deeemtee-<version>-Windows-x64.zip`):** Contains `Deeemtee.vst3` (copy to `C:\Program Files\Common Files\VST3`) and `Deeemtee.exe` (Standalone).
+
+## Building from Source
+
+Requires CMake 3.22+, C++20 compiler (Visual Studio 2022/2026 on Windows or Xcode on macOS), and external dependencies in `external/`:
+
+```bash
+mkdir -p external
+git clone --depth 1 --branch 8.0.15 https://github.com/juce-framework/JUCE.git external/JUCE
+git clone https://github.com/mmorise/World.git external/World && git -C external/World checkout c794856
+git clone https://github.com/Signalsmith-Audio/signalsmith-stretch.git external/signalsmith-stretch && git -C external/signalsmith-stretch checkout 88061fd
+git clone --depth 1 --branch 0.6.6 https://github.com/Signalsmith-Audio/linear.git external/signalsmith-linear
+```
+
+### Windows (x64)
 
 ```powershell
-git clone --depth 1 --branch 8.0.15 https://github.com/juce-framework/JUCE.git external/JUCE
 cmake -S . -B build -G "Visual Studio 18 2026" -A x64
 cmake --build build --config Release --target Deeemtee_VST3 Deeemtee_Standalone dmt_render_test
 ```
 
-`COPY_PLUGIN_AFTER_BUILD` включён: VST3 копируется в `C:\Program Files\Common Files\VST3`.
-Standalone: `build\Deeemtee_artefacts\Release\Standalone\Deeemtee.exe`.
-VST3: `build\Deeemtee_artefacts\Release\VST3\Deeemtee.vst3`.
-
-## Проверка без DAW
+Run the headless verification suite:
 
 ```powershell
 build\dmt_render_test_artefacts\Release\dmt_render_test.exe demos
 ```
 
-Проверяет: старт фразы на нужной доле (точность ~3 мс), повтор после перемотки,
-режим Fit по длине ноты, и пишет демо-файлы по голосам и режимам в `demos/`.
+### macOS (Universal `arm64` + `x86_64`)
 
-## Как пользоваться
-
-1. Выберите голос и режим:
-   - `Tune = Force note` — голос поёт ровно на высоте ноты (встроенная мелодия голоса
-     вырезается пересинтезом). Это основной режим для партий.
-   - `Tune = Natural melody` — голос сохраняет свою интонацию, высота ноты только
-     транспонирует его.
-2. Клик по пустому месту сетки — создаётся нота, сразу открывается поле текста.
-3. Введите фразу и нажмите Enter. Фраза рендерится в фоне (жёлтая точка — ещё не готова).
-4. Тяните ноту мышью, правый край — длина, `Alt`+клик или правая кнопка — удалить.
-5. `Ctrl`+колесо — зум, `Shift`+колесо — горизонтальный скролл, колесо — вертикальный.
-6. `Ctrl+Z` / `Ctrl+Shift+Z` — undo/redo, `Delete` — удалить выбранную ноту.
-7. Режим `Fit` — фраза укладывается точно в длину ноты; `Speech` — звучит целиком.
-8. Запустите транспорт DAW: фразы стартуют с нотами, перемотка и цикл корректно
-   перезапускают их с нужного места.
-
-В Standalone транспорт не нужен: при первом открытии загружается демо-партия.
-
-## Голоса
-
-Плагин работает с любым SAPI 5-голосом. Для нужного тембра:
-
-1. Установить `WinTalkerSAPI5X64.exe` (пакет WinTalker SAPI5, требует прав
-   администратора). После установки в списке появляются BadNews, Bells, Boing,
-   Bubbles, Cellos, Deranged, Fred, GoodNews, Hysterical, Junior, Kathy,
-   PipeOrgan, Princess, Ralph, Trinoids, Whisper, Zarvox.
-2. По умолчанию выбирается **Bad News**, дальше по приоритету Good News, Cellos,
-   Pipe Organ, Bells, Bubbles, Trinoids, Zarvox. Голос переключается в списке в шапке.
-3. Каждая отрендеренная фраза нормализуется по пику, поэтому голоса с разной
-   громкостью (Cellos и Bad News) звучат в миксе одинаково предсказуемо.
-
-Голоса в поставку плагина не входят и права на них не наши: это отдельная
-установка на машине пользователя.
-
-## Архитектура
-
-```
-Партия (PartModel, message thread)
-        │ immutable snapshot
-        ▼
-RenderManager (worker thread) ──► SAPI 5 ──► resample/WSOLA ──► Clip cache
-        │ immutable PlaybackPlan (atomic)
-        ▼
-processBlock: планировщик по ppq хоста → микширование клипов
+```bash
+cmake -S . -B build-mac -DCMAKE_BUILD_TYPE=Release -DDEEEMTEE_UNIVERSAL=ON
+cmake --build build-mac --config Release --parallel --target Deeemtee_VST3 Deeemtee_AU Deeemtee_Standalone
+./tools/macos/build_pkg.sh build-mac dist 0.2.0
 ```
 
-- `src/dmt/PartModel.*` — ноты и undo, снапшоты неизменяемы.
-- `src/dmt/RenderManager.*` — очередь рендера, ключ кэша (нота, голос, темп, высота),
-  публикация плана; старые планы освобождаются на message thread после аудиоблока.
-- `src/dmt/SpeechEngine.h` — абстракция TTS. Реализации: `SapiEngine` (Windows),
-  `ToneEngine` (тестовые слоги, если голосов нет).
-- `src/dmt/AudioTools.*` — ресемплинг, WSOLA, обрезка тишины, фейды.
-- `src/dmt/PitchTracker.*` — авто-корреляционный трекинг f0 (децимация до 8 кГц,
-  медианное сглаживание, заполнение коротких провалов).
-- `src/dmt/Psola.*` — TD-PSOLA: шаг гранул = период целевой ноты, а время чтения
-  задаётся отдельно, поэтому за один проход получаются и точная высота, и нужная
-  длина ноты. Форманты и характер голоса сохраняются.
-- `src/dmt/PianoRoll.*`, `PluginEditor.*` — интерфейс.
+## Architecture
 
-## Найденные подводные камни
-
-- SAPI добавляет к WAV хвост тишины до ~0.7 с; обрезаем до транспонирования,
-  иначе Fit растягивает тишину вместо речи.
-- `GlobalSize()` для потока в памяти возвращает размер блока аллокатора, а не длину
-  данных: реальную длину берём из `IStream::Stat`.
-- У `ISpVoice`/SAPI нет безопасного параллельного `Speak`: рендер сериализован мьютексом
-  (фоновый рендер и офлайн-экспорт могут совпасть).
-- Хост может отдавать `ppq` только в начале блока — смещение внутри блока считаем
-  в сэмплах, поэтому атака точная.
-
-## Ограничения
-
-- Голоса MacinTalk не входят в поставку: их ставит отдельный установщик WinTalker
-  SAPI5 с правами администратора. Без него плагин работает на системных голосах.
-- SSML `prosody pitch/rate` движок WinTalker игнорирует — высота делается только
-  ресемплингом (это же даёт «чипмэнк»-характер референса), темп — через `SetRate`.
-- Пока нет: импорта/экспорта MIDI, сохранения рендеров в проекте для переноса на другой
-  компьютер, эффектов (delay/ритмические повторы), macOS-сборки, per-note velocity UI.
-
-## Дальше
-
-1. Отдельный слой эффектов под Shpongle (синхронный delay, форманд-шифт, статтер).
-2. macOS: `AVSpeechSynthesizer`/`say` с голосами Fred/Zarvox/Trinoids + AU/VST3.
-3. Сохранение рендеров в состоянии проекта (играть без движка).
-4. Импорт MIDI и перенос партии между экземплярами.
+- `src/dmt/PartModel.*` — Piano Roll note model with undo/redo and immutable `PartSnapshot`s.
+- `src/dmt/RenderManager.*` — Background worker thread, 2-level cache (TTS/WORLD analysis + synthesized clips), and epoch-safe atomic `PlaybackPlan` publishing.
+- `src/dmt/VocalSynth.*` — WORLD vocoder, Signalsmith Stretch, and Sampler Varispeed synthesis + vowel-aware time mapping and syllable boundary detection.
+- `src/dmt/PluginProcessor.*` — Lock-free DAW transport scheduler, real-time MIDI Script polyphonic voice pool, and `EffectsRack`.
+- `src/dmt/PluginEditor.*`, `PianoRoll.*`, `MidiTextEditor.*`, `HardwareLookAndFeel.*` — Hardware-styled UI, Piano Roll, and CRT MIDI Script editor.
+- `src/dmt/SpeechEngine.h`, `SapiEngine.*`, `MacSpeechEngine.*`, `ToneEngine.*` — Platform TTS backends.
