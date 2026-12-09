@@ -23,6 +23,11 @@ A synthetic speech & vocal instrument plugin (**VST3 / AU / Standalone**) for **
 
 ## Installation
 
+> [!IMPORTANT]
+> **Windows users — Classic MacinTalk Voices (`Bad News`, `Good News`, `Cellos`, `Zarvox`, `Pipe Organ`, etc.):**
+> Deeemtee does **not** bundle these voices. On **macOS**, they are built into the OS (`say`). On **Windows**, the plugin works out of the box with any system SAPI 5 voice, but to get the classic MacinTalk voices you need to install **WinTalker SAPI5 (x64)** separately (requires Administrator privileges):
+> **[Download WinTalkerSAPI5.zip (DataJake TTS Archive)](https://datajake.braillescreen.net/TTS/SAPI/Various/Engines/WinTalkerSAPI5.zip)** — extract and run `WinTalkerSAPI5X64.exe`, then restart your DAW.
+
 Pre-built binaries are available on the [Releases](https://github.com/orange303-afk/Deeemtee/releases) page:
 
 - **macOS Universal (`Deeemtee-<version>-macOS-Universal.pkg`):** Installs `Deeemtee.vst3` (`/Library/Audio/Plug-Ins/VST3`), `Deeemtee.component` (`/Library/Audio/Plug-Ins/Components`), and `Deeemtee.app` (`/Applications`). Includes a `postinstall` script that automatically clears `com.apple.quarantine` attributes from the freshly installed bundles and refreshes `AudioComponentRegistrar`.
