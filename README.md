@@ -2,6 +2,9 @@
 
 A synthetic speech & vocal instrument plugin (**VST3 / AU / Standalone**) for **Windows** and **macOS Universal** (`arm64` + `x86_64`). Built around classic MacinTalk-style voices, a built-in Piano Roll, a live **MIDI Script Mode**, and a **WORLD + Signalsmith Stretch** vocal resynthesis engine inspired by *Divine Moments of Truth*.
 
+<img width="1572" height="968" alt="image" src="https://github.com/user-attachments/assets/4f3db774-656e-421e-95fd-4186033eb5f3" />
+
+
 ## Features
 
 - **Two Input Modes:**
