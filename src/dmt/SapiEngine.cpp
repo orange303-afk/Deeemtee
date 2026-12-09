@@ -19,7 +19,9 @@ namespace
         ComScope()
         {
             hr = CoInitializeEx (nullptr, COINIT_MULTITHREADED);
-            ownsInit = SUCCEEDED (hr) && hr != S_FALSE;
+            // Microsoft COM rule: EVERY call returning S_OK OR S_FALSE increments the thread's
+            // COM refcount and MUST be paired with CoUninitialize(). RPC_E_CHANGED_MODE does not.
+            ownsInit = SUCCEEDED (hr);
         }
         ~ComScope()
         {
@@ -48,8 +50,32 @@ namespace
         return w;
     }
 
+    ISpObjectToken* openTokenDirect (const juce::String& voiceId)
+    {
+        if (voiceId.isEmpty())
+            return nullptr;
+
+        ISpObjectToken* token = nullptr;
+        if (FAILED (CoCreateInstance (CLSID_SpObjectToken, nullptr, CLSCTX_ALL,
+                                      IID_ISpObjectToken, (void**) &token))
+            || token == nullptr)
+            return nullptr;
+
+        const auto wide = toWide (voiceId);
+        if (FAILED (token->SetId (nullptr, wide.c_str(), FALSE)))
+        {
+            token->Release();
+            return nullptr;
+        }
+
+        return token;
+    }
+
     ISpObjectToken* findToken (const juce::String& voiceId)
     {
+        if (auto* direct = openTokenDirect (voiceId))
+            return direct;
+
         ISpObjectTokenCategory* category = nullptr;
         if (FAILED (CoCreateInstance (CLSID_SpObjectTokenCategory, nullptr, CLSCTX_ALL,
                                       IID_ISpObjectTokenCategory, (void**) &category))
@@ -186,17 +212,19 @@ std::vector<VoiceInfo> SapiEngine::listVoices()
 
 bool SapiEngine::setVoice (const juce::String& voiceId)
 {
+    const juce::ScopedLock engineGuard (engineLock);
     currentVoice = voiceId;
     return true;
 }
 
 juce::String SapiEngine::getVoice() const
 {
+    const juce::ScopedLock engineGuard (engineLock);
     return currentVoice;
 }
 
-bool SapiEngine::render (const juce::String& text, int ratePercent,
-                         RenderedSpeech& out, juce::String& error)
+bool SapiEngine::render (const juce::String& requestedVoice, const juce::String& text,
+                         int ratePercent, RenderedSpeech& out, juce::String& error)
 {
     if (text.trim().isEmpty())
     {
@@ -204,9 +232,11 @@ bool SapiEngine::render (const juce::String& text, int ratePercent,
         return false;
     }
 
-    // The SAPI engine is not safe across concurrent Speak calls: the background
-    // renderer and an offline export can ask at the same time.
+    // All SAPI calls are serialized by engineLock to prevent 0xC0000409 crashes
+    // when background worker and offline export run concurrently.
     const juce::ScopedLock renderLock (engineLock);
+
+    const juce::String targetVoice = requestedVoice.isNotEmpty() ? requestedVoice : currentVoice;
 
     ComScope com;
     if (! com.ok())
@@ -215,25 +245,9 @@ bool SapiEngine::render (const juce::String& text, int ratePercent,
         return false;
     }
 
-    ISpVoice* voice = nullptr;
-    if (FAILED (CoCreateInstance (CLSID_SpVoice, nullptr, CLSCTX_ALL, IID_ISpVoice, (void**) &voice))
-        || voice == nullptr)
-    {
-        error = "SAPI voice could not be created";
-        return false;
-    }
-
-    ISpObjectToken* token = findToken (currentVoice);
-    if (token != nullptr)
-    {
-        voice->SetVoice (token);
-        token->Release();
-    }
-
-    const int sapiRate = juce::jlimit (-10, 10, juce::roundToInt (ratePercent / 5.0f));
-    voice->SetRate ((long) sapiRate);
-
     bool ok = false;
+    const int sapiRate = juce::jlimit (-10, 10, juce::roundToInt (ratePercent / 5.0f));
+    const auto wide = toWide (text);
 
     for (const int sampleRate : { 44100, 22050 })
     {
@@ -256,84 +270,94 @@ bool SapiEngine::render (const juce::String& text, int ratePercent,
 
         if (SUCCEEDED (spStream->SetBaseStream (mem.stream, SPDFID_WaveFormatEx, &wfx)))
         {
-            if (SUCCEEDED (voice->SetOutput (spStream, TRUE)))
+            // Create a fresh ISpVoice per attempt and NEVER call voice->SetOutput(nullptr, TRUE),
+            // because NULL tells SAPI5 to open the default Windows audio output device (SpMMAudioOut/WASAPI)
+            // inside the DAW process, which can hang Cubase on shutdown!
+            ISpVoice* voice = nullptr;
+            if (SUCCEEDED (CoCreateInstance (CLSID_SpVoice, nullptr, CLSCTX_ALL, IID_ISpVoice, (void**) &voice))
+                && voice != nullptr)
             {
-                const auto wide = toWide (text);
-                const HRESULT speak = voice->Speak (wide.c_str(), SPF_DEFAULT, nullptr);
-
-                // The real length lives in the stream, not in GlobalSize(): an
-                // HGLOBAL grows in blocks, so GlobalSize returns trailing zeros.
-                ULONGLONG streamBytes = 0;
+                if (ISpObjectToken* token = findToken (targetVoice))
                 {
-                    STATSTG stat {};
-                    if (SUCCEEDED (mem.stream->Stat (&stat, STATFLAG_NONAME)))
-                        streamBytes = stat.cbSize.QuadPart;
+                    voice->SetVoice (token);
+                    token->Release();
                 }
 
-                voice->SetOutput (nullptr, TRUE);
-                spStream->Close();
+                voice->SetRate ((long) sapiRate);
 
-                if (SUCCEEDED (speak))
+                if (SUCCEEDED (voice->SetOutput (spStream, TRUE)))
                 {
-                    HGLOBAL handle = nullptr;
-                    if (SUCCEEDED (GetHGlobalFromStream (mem.stream, &handle)) && handle != nullptr)
-                    {
-                        const SIZE_T size = (SIZE_T) juce::jmin (streamBytes, (ULONGLONG) GlobalSize (handle));
-                        if (size > 44)
-                        {
-                            const auto* bytes = static_cast<const unsigned char*> (GlobalLock (handle));
-                            if (bytes != nullptr)
-                            {
-                                // Find the "data" chunk when a RIFF header is present.
-                                size_t dataOffset = 0;
-                                size_t dataSize = size;
-                                bool found = false;
-                                for (size_t i = 0; i + 8 < size; ++i)
-                                {
-                                    if (bytes[i] == 'd' && bytes[i + 1] == 'a'
-                                        && bytes[i + 2] == 't' && bytes[i + 3] == 'a')
-                                    {
-                                        dataOffset = i + 8;
-                                        const auto* d = &bytes[i + 4];
-                                        dataSize = (size_t) d[0] | ((size_t) d[1] << 8)
-                                                 | ((size_t) d[2] << 16) | ((size_t) d[3] << 24);
-                                        // SAPI writes a placeholder size while streaming.
-                                        if (dataSize == 0 || dataOffset + dataSize > size)
-                                            dataSize = size - dataOffset;
-                                        found = true;
-                                        break;
-                                    }
-                                }
-                                juce::ignoreUnused (found);
+                    const HRESULT speak = voice->Speak (wide.c_str(), SPF_DEFAULT, nullptr);
 
-                                const int numSamples = (int) (dataSize / 2);
-                                if (numSamples > 0)
+                    // Release voice FIRST so it drops its reference to spStream cleanly
+                    // without ever touching the system audio output device.
+                    voice->Release();
+                    voice = nullptr;
+
+                    ULONGLONG streamBytes = 0;
+                    {
+                        STATSTG stat {};
+                        if (SUCCEEDED (mem.stream->Stat (&stat, STATFLAG_NONAME)))
+                            streamBytes = stat.cbSize.QuadPart;
+                    }
+
+                    spStream->Close();
+
+                    if (SUCCEEDED (speak))
+                    {
+                        HGLOBAL handle = nullptr;
+                        if (SUCCEEDED (GetHGlobalFromStream (mem.stream, &handle)) && handle != nullptr)
+                        {
+                            const SIZE_T size = (SIZE_T) juce::jmin (streamBytes, (ULONGLONG) GlobalSize (handle));
+                            if (size > 44)
+                            {
+                                const auto* bytes = static_cast<const unsigned char*> (GlobalLock (handle));
+                                if (bytes != nullptr)
                                 {
-                                    out.buffer.setSize (1, numSamples);
-                                    auto* dst = out.buffer.getWritePointer (0);
-                                    const auto* src = reinterpret_cast<const short*> (bytes + dataOffset);
-                                    for (int i = 0; i < numSamples; ++i)
-                                        dst[i] = (float) src[i] / 32768.0f;
-                                    out.sampleRate = (double) sampleRate;
-                                    ok = true;
+                                    size_t dataOffset = 0;
+                                    size_t dataSize = size;
+                                    for (size_t i = 0; i + 8 < size; ++i)
+                                    {
+                                        if (bytes[i] == 'd' && bytes[i + 1] == 'a'
+                                            && bytes[i + 2] == 't' && bytes[i + 3] == 'a')
+                                        {
+                                            dataOffset = i + 8;
+                                            const auto* d = &bytes[i + 4];
+                                            dataSize = (size_t) d[0] | ((size_t) d[1] << 8)
+                                                     | ((size_t) d[2] << 16) | ((size_t) d[3] << 24);
+                                            if (dataSize == 0 || dataOffset + dataSize > size)
+                                                dataSize = size - dataOffset;
+                                            break;
+                                        }
+                                    }
+
+                                    const int numSamples = (int) (dataSize / 2);
+                                    if (numSamples > 0)
+                                    {
+                                        out.buffer.setSize (1, numSamples);
+                                        auto* dst = out.buffer.getWritePointer (0);
+                                        const auto* src = reinterpret_cast<const short*> (bytes + dataOffset);
+                                        for (int i = 0; i < numSamples; ++i)
+                                            dst[i] = (float) src[i] / 32768.0f;
+                                        out.sampleRate = (double) sampleRate;
+                                        ok = true;
+                                    }
+                                    GlobalUnlock (handle);
                                 }
-                                GlobalUnlock (handle);
                             }
                         }
                     }
                 }
-            }
-            else
-            {
-                spStream->Release();
-                continue;
+                else
+                {
+                    voice->Release();
+                    voice = nullptr;
+                }
             }
         }
         spStream->Release();
         if (ok) break;
     }
-
-    voice->Release();
 
     if (! ok)
         error = "The voice produced no audio";
@@ -347,10 +371,20 @@ SapiEngine::SapiEngine() = default;
 SapiEngine::~SapiEngine() = default;
 bool SapiEngine::isAvailable() { return false; }
 std::vector<VoiceInfo> SapiEngine::listVoices() { return {}; }
-bool SapiEngine::setVoice (const juce::String& v) { currentVoice = v; return false; }
-juce::String SapiEngine::getVoice() const { return currentVoice; }
+bool SapiEngine::setVoice (const juce::String& v)
+{
+    const juce::ScopedLock engineGuard (engineLock);
+    currentVoice = v;
+    return false;
+}
+juce::String SapiEngine::getVoice() const
+{
+    const juce::ScopedLock engineGuard (engineLock);
+    return currentVoice;
+}
 
-bool SapiEngine::render (const juce::String&, int, RenderedSpeech&, juce::String& error)
+bool SapiEngine::render (const juce::String&, const juce::String&, int,
+                         RenderedSpeech&, juce::String& error)
 {
     error = "SAPI is only available on Windows";
     return false;

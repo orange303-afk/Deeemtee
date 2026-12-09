@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<Deeemtee voice="HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech\Voices\Tokens\WinTalkerGoodNews"
+          presetName="Schpongled">
+  <PARAM id="engine" value="0.0"/>
+  <PARAM id="formant" value="0.0"/>
+  <PARAM id="formantLink" value="0.0"/>
+  <PARAM id="gain" value="2.5"/>
+  <PARAM id="mode" value="1.0"/>
+  <PARAM id="playMode" value="2.0"/>
+  <PARAM id="rate" value="0.0"/>
+  <PARAM id="robot" value="48.0"/>
+  <PARAM id="tune" value="1.0"/>
+  <PARAM id="vibrato" value="44.0"/>
+  <PARAM id="width" value="71.0"/>
+  <NOTES>
+    <NOTE id="1" start="0.0" length="1.0" note="43" vel="0.8550003170967102" text="Deee-"/>
+    <NOTE id="2" start="1.0" length="0.5" note="55" vel="0.787401556968689" text="-eem"/>
+    <NOTE id="3" start="1.5" length="1.0" note="53" vel="0.787401556968689" text="-tee"/>
+    <NOTE id="4" start="2.5" length="1.0" note="50" vel="0.787401556968689" text="deee"/>
+    <NOTE id="5" start="3.5" length="1.0" note="48" vel="0.787401556968689" text="eem"/>
+    <NOTE id="6" start="4.5" length="0.5" note="50" vel="0.787401556968689" text="tee"/>
+    <NOTE id="7" start="5.0" length="1.25" note="43" vel="0.787401556968689" text="Dee"/>
+    <NOTE id="8" start="6.0" length="0.75" note="55" vel="0.787401556968689" text="Eem"/>
+    <NOTE id="9" start="6.5" length="1.25" note="53" vel="0.787401556968689" text="tee"/>
+    <NOTE id="10" start="7.5" length="1.25" note="50" vel="0.787401556968689" text="dee"/>
+    <NOTE id="11" start="8.5" length="1.0" note="48" vel="0.787401556968689" text="eem"/>
+    <NOTE id="12" start="9.5" length="0.5" note="50" vel="0.787401556968689" text="tee"/>
+    <NOTE id="13" start="10.0" length="1.0" note="43" vel="0.787401556968689" text="la"/>
+    <NOTE id="14" start="11.0" length="0.5" note="55" vel="0.787401556968689" text="la"/>
+    <NOTE id="15" start="11.5" length="1.0" note="53" vel="0.787401556968689" text="la"/>
+    <NOTE id="16" start="12.5" length="1.0" note="50" vel="0.787401556968689" text="la"/>
+    <NOTE id="17" start="13.5" length="1.0" note="48" vel="0.787401556968689" text="la"/>
+    <NOTE id="18" start="14.5" length="0.5" note="50" vel="0.787401556968689" text="la"/>
+    <NOTE id="19" start="15.0" length="1.0" note="43" vel="0.787401556968689" text="eel"/>
+    <NOTE id="20" start="16.0" length="0.5" note="55" vel="0.787401556968689" text="ess"/>
+    <NOTE id="21" start="16.5" length="1.0" note="53" vel="0.787401556968689" text="dee"/>
+    <NOTE id="22" start="17.5" length="0.75" note="50" vel="0.787401556968689" text="to"/>
+    <NOTE id="23" start="18.0" length="0.75" note="48" vel="0.787401556968689" text="dee"/>
+    <NOTE id="24" start="18.5" length="0.5" note="50" vel="0.787401556968689" text="eem"/>
+    <NOTE id="25" start="19.0" length="0.75" note="53" vel="0.787401556968689" text="tee"/>
+    <NOTE id="42" start="19.61666700575087" length="0.6333329942491304" note="50" vel="0.8500000238418579" text="aa"/>
+  </NOTES>
+</Deeemtee>

@@ -108,8 +108,15 @@ int main (int argc, char** argv)
     proc.setPlayConfigDetails (0, 2, kSampleRate, kBlockSize);
     proc.prepareToPlay (kSampleRate, kBlockSize);
 
-    std::printf ("engine: %s, voice: %s\n",
-                 proc.getEngineName().toRawUTF8(), proc.getVoiceId().toRawUTF8());
+    std::printf ("engine: %s, voice: %s, defaultPreset: %s (%zu notes)\n",
+                 proc.getEngineName().toRawUTF8(), proc.getVoiceId().toRawUTF8(),
+                 proc.getCurrentPresetName().toRawUTF8(), proc.part.getNotes().size());
+
+    results.check (proc.getCurrentPresetName() == "Schpongled" && proc.part.getNotes().size() == 26,
+                   "default Schpongled preset loaded automatically with 26 notes");
+
+    // Reset vibrato to 10 cents for strict pitch steadiness measurements below.
+    proc.renderer.setVibratoDepth (10.0f);
 
     // ---- 1. A single phrase at beat 2 must start at 1.0 s at 120 bpm ---------
     {
@@ -254,7 +261,9 @@ int main (int argc, char** argv)
 
         std::vector<dmt::VoiceInfo> demoVoices;
         for (auto& v : voices)
-            if (v.name == "BadNews" || v.name == "GoodNews" || v.name == "Cellos")
+            if (v.name == "BadNews" || v.name == "Bad News"
+                || v.name == "GoodNews" || v.name == "Good News"
+                || v.name == "Cellos")
                 demoVoices.push_back (v);
 
         if (demoVoices.empty())
@@ -465,6 +474,88 @@ int main (int argc, char** argv)
         }
 
         proc.setInternalTempo (120.0);
+    }
+
+    // ---- 7. New engines, hyphen syllable chain, Shpongle FX & clip embedding --
+    {
+        std::printf ("test 7: engines, syllable chain, FX & state embedding\n");
+        proc.setInternalTempo (110.0);
+        proc.renderer.setMode (dmt::SpeechMode::fit);
+        proc.renderer.setForcePitch (true);
+
+        // 7a. Hyphen-linked syllables ("di-vi-ne") on 3 distinct pitches
+        std::vector<dmt::PhraseNote> sylNotes;
+        sylNotes.push_back (makeNote (71, 0.0, 0.75, 55, "di-"));
+        sylNotes.push_back (makeNote (72, 0.75, 0.75, 60, "vi-"));
+        sylNotes.push_back (makeNote (73, 1.50, 1.50, 62, "ne"));
+        proc.part.replaceAll (std::move (sylNotes));
+        proc.renderer.ensureAllRendered();
+
+        {
+            juce::AudioBuffer<float> out (2, (int) (3.0 * kSampleRate));
+            out.clear();
+            proc.setInternalPosition (0.0);
+            renderSeconds (proc, 3.0, out, 0);
+            writeWav (outDir.getChildFile ("09_syllable_chain.wav"), out);
+            results.check (out.getMagnitude (0, 0, out.getNumSamples()) > 0.05f, "hyphen syllable chain renders");
+        }
+
+        // 7b. Stereo Width vocal polish check
+        proc.loadDemoPart();
+        if (auto* wp = proc.apvts.getParameter ("width"))
+            wp->setValueNotifyingHost (wp->convertTo0to1 (45.0f));
+        proc.renderer.setEngineMode (dmt::SynthEngineMode::autoEngine);
+        proc.renderer.ensureAllRendered();
+        {
+            juce::AudioBuffer<float> out (2, (int) (12.0 * kSampleRate));
+            out.clear();
+            proc.setInternalPosition (0.0);
+            renderSeconds (proc, 12.0, out, 0);
+            writeWav (outDir.getChildFile ("10_shpongle_fx_demo.wav"), out);
+
+            double diffEnergy = 0.0;
+            const auto* l = out.getReadPointer (0);
+            const auto* r = out.getReadPointer (1);
+            for (int i = 0; i < out.getNumSamples(); ++i)
+            {
+                const double d = (double) l[i] - (double) r[i];
+                diffEnergy += d * d;
+            }
+            const double sideRms = std::sqrt (diffEnergy / (double) out.getNumSamples());
+            results.check (sideRms > 0.005, "Stereo Width produces wide stereo image: side RMS "
+                                           + juce::String (sideRms, 4));
+        }
+
+        // 7c. Signalsmith Stretch poly engine explicitly (e.g. for PipeOrgan/Zarvox/Cellos)
+        proc.renderer.setEngineMode (dmt::SynthEngineMode::polyStretch);
+        proc.renderer.ensureAllRendered();
+        {
+            juce::AudioBuffer<float> out (2, (int) (4.0 * kSampleRate));
+            out.clear();
+            proc.setInternalPosition (0.0);
+            renderSeconds (proc, 4.0, out, 0);
+            writeWav (outDir.getChildFile ("11_poly_stretch.wav"), out);
+            results.check (out.getMagnitude (0, 0, out.getNumSamples()) > 0.05f, "Signalsmith polyStretch engine renders");
+        }
+
+        // 7d. Preset save & load (.dmtpreset) round-trip
+        const auto presetFile = outDir.getChildFile ("test_roundtrip.dmtpreset");
+        juce::String presetErr;
+        if (auto* fp = proc.apvts.getParameter ("formant"))
+            fp->setValueNotifyingHost (fp->convertTo0to1 (3.5f));
+        const bool saved = proc.savePresetToFile (presetFile, presetErr);
+        results.check (saved && presetFile.existsAsFile(), "preset saves to .dmtpreset file");
+
+        dmt::DeeemteeProcessor restored;
+        restored.setPlayConfigDetails (0, 2, kSampleRate, kBlockSize);
+        restored.prepareToPlay (kSampleRate, kBlockSize);
+        const bool loaded = restored.loadPresetFromFile (presetFile, presetErr);
+        results.check (loaded, "preset loads from .dmtpreset file");
+        results.check (restored.part.getNotes().size() == proc.part.getNotes().size(),
+                       "preset round-trip restores all notes");
+        results.check (std::abs (restored.apvts.getRawParameterValue ("formant")->load() - 3.5f) < 0.05f,
+                       "preset round-trip restores vocal parameters");
+        presetFile.deleteFile();
     }
 
     proc.setInternalTransport (false);

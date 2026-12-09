@@ -1,6 +1,7 @@
 #pragma once
 
 #include <juce_audio_basics/juce_audio_basics.h>
+#include <array>
 
 namespace dmt::audio
 {
@@ -21,6 +22,15 @@ void applyEdgeFades (juce::AudioBuffer<float>& buffer, double sampleRate,
 /** Removes leading and trailing silence so a phrase starts tight on the beat. */
 void trimSilence (juce::AudioBuffer<float>& buffer, float threshold = 0.002f,
                   double sampleRate = 44100.0);
+
+/** Active-RMS loudness normalization with a peak ceiling so short syllables
+    and full phrases match in perceived loudness without clipping. */
+void normalizeLoudness (juce::AudioBuffer<float>& mono,
+                        float targetRms = 0.18f,
+                        float peakCeiling = 0.72f);
+
+/** Computes a compact 64-bin peak waveform preview for UI rendering. */
+std::array<float, 64> buildWaveformPreview (const juce::AudioBuffer<float>& buffer);
 
 /** Copies mono into a stereo buffer. */
 void monoToStereo (const juce::AudioBuffer<float>& mono, juce::AudioBuffer<float>& stereo);

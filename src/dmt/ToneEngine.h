@@ -24,7 +24,7 @@ public:
     bool setVoice (const juce::String&) override { return true; }
     juce::String getVoice() const override { return "tone"; }
 
-    bool render (const juce::String& text, int ratePercent,
+    bool render (const juce::String& voiceId, const juce::String& text, int ratePercent,
                  RenderedSpeech& out, juce::String& error) override;
 
 private:

@@ -1,6 +1,11 @@
 build/
 external/JUCE/
+external/World/
+external/signalsmith-stretch/
+external/signalsmith-linear/
 demos/
+dist/
+Presets/
 test-out/
 *.user
 *.suo

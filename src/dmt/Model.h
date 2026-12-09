@@ -7,15 +7,16 @@
 namespace dmt
 {
 
-/** One phrase typed into a note of the piano roll. */
+/** One phrase or syllable typed into a note of the piano roll. */
 struct PhraseNote
 {
     juce::int64 id = 0;
     double startBeat = 0.0;
     double lengthBeats = 1.0;
     int midiNote = 60;
-    float velocity = 0.8f;
+    float velocity = 0.85f;
     juce::String text;
+    juce::String voiceId; // empty => inherit global track voice
 
     bool sameContent (const PhraseNote& o) const noexcept
     {
@@ -23,13 +24,14 @@ struct PhraseNote
             && lengthBeats == o.lengthBeats
             && midiNote == o.midiNote
             && velocity == o.velocity
-            && text == o.text;
+            && text == o.text
+            && voiceId == o.voiceId;
     }
 
     double endBeat() const noexcept { return startBeat + lengthBeats; }
 };
 
-/** Immutable snapshot of the part, published to the audio thread. */
+/** Immutable snapshot of the part, published to the render manager. */
 struct PartSnapshot
 {
     std::vector<PhraseNote> notes;
@@ -55,8 +57,24 @@ using PartPtr = std::shared_ptr<const PartSnapshot>;
 
 enum class SpeechMode
 {
-    speech = 0, // phrase keeps its natural length, note only sets the start
-    fit = 1     // phrase is time-stretched to the note length
+    speech = 0, // phrase keeps its natural length, note sets start
+    fit = 1,    // phrase is smartly stretched to match note length
+    chop = 2    // phrase is gated/chopped at note length
+};
+
+enum class SynthEngineMode
+{
+    autoEngine = 0,       // WORLD for vocal voices, Signalsmith Stretch for poly/FX voices
+    vocalWorld = 1,       // WORLD vocoder (f0 + CheapTrick formants + D4C aperiodicity)
+    polyStretch = 2,      // Signalsmith Stretch (phase-locked polyphonic/FX pitch & time)
+    samplerVarispeed = 3  // Classic 1998 sampler varispeed resampling (+ optional stretch)
+};
+
+enum class VoicePlayMode
+{
+    poly = 0,
+    mono = 1,
+    legato = 2
 };
 
 /** Pitch a note is sung at without any processing: C4. */
@@ -65,6 +83,11 @@ constexpr int kNaturalNote = 60;
 inline double noteToSemitones (int midiNote) noexcept
 {
     return (double) (midiNote - kNaturalNote);
+}
+
+inline double midiNoteToHz (int midiNote) noexcept
+{
+    return 440.0 * std::pow (2.0, (double) (midiNote - 69) / 12.0);
 }
 
 } // namespace dmt

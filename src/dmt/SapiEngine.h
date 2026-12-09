@@ -6,7 +6,7 @@ namespace dmt
 {
 
 /** Windows SAPI 5 backend. Works with any registered voice, including the
-    classic MacinTalk voices once macvoices-sapi5 is installed. */
+    classic MacinTalk voices once WinTalker SAPI5 is installed. */
 class SapiEngine final : public SpeechEngine
 {
 public:
@@ -21,7 +21,7 @@ public:
     bool setVoice (const juce::String& voiceId) override;
     juce::String getVoice() const override;
 
-    bool render (const juce::String& text, int ratePercent,
+    bool render (const juce::String& voiceId, const juce::String& text, int ratePercent,
                  RenderedSpeech& out, juce::String& error) override;
 
     static bool isAvailable();

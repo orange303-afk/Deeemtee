@@ -14,14 +14,20 @@ void resample (const juce::AudioBuffer<float>& in, double speed,
     out.setSize (1, numOutSamples, false, true, true);
     out.clear();
 
-    if (numIn <= 1)
+    if (numIn <= 1 || speed <= 0.0)
         return;
 
-    const auto* src = in.getReadPointer (0);
+    // LagrangeInterpolator reads ahead past the last sample without bounds checks.
+    // Pad the source with trailing zeros sized for the requested output span.
+    const int neededIn = (int) std::ceil ((double) numOutSamples * speed) + 16;
+    const int paddedLen = juce::jmax (numIn, neededIn);
+    std::vector<float> padded ((size_t) paddedLen, 0.0f);
+    std::copy (in.getReadPointer (0), in.getReadPointer (0) + numIn, padded.begin());
+
     auto* dst = out.getWritePointer (0);
     juce::LagrangeInterpolator interpolator;
     interpolator.reset();
-    interpolator.process (speed, src, dst, numOutSamples);
+    interpolator.process (speed, padded.data(), dst, numOutSamples);
 }
 
 void timeStretch (const juce::AudioBuffer<float>& in, int numOutSamples,
@@ -37,7 +43,6 @@ void timeStretch (const juce::AudioBuffer<float>& in, int numOutSamples,
 
     if (numIn < frameSize * 2 || numOutSamples < frameSize * 2)
     {
-        // Too short to stretch meaningfully: nearest resample keeps the timing.
         for (int i = 0; i < numOutSamples; ++i)
         {
             const double srcPos = (double) i * (double) (numIn - 1) / (double) juce::jmax (1, numOutSamples - 1);
@@ -57,6 +62,8 @@ void timeStretch (const juce::AudioBuffer<float>& in, int numOutSamples,
         window[(size_t) i] = 0.5f - 0.5f * (float) std::cos (2.0 * juce::MathConstants<double>::pi
                                                              * (double) i / (double) (frameSize - 1));
 
+    std::vector<float> winSum ((size_t) numOutSamples, 0.0f);
+
     const double ratio = (double) (numIn - frameSize) / (double) juce::jmax (1, numOutSamples - frameSize);
     const int searchRadius = hop / 2;
     const int corrLen = hop;
@@ -64,7 +71,7 @@ void timeStretch (const juce::AudioBuffer<float>& in, int numOutSamples,
     int previousInputPos = -1;
     int synPos = 0;
 
-    while (synPos + frameSize <= numOutSamples)
+    while (synPos < numOutSamples)
     {
         const int ideal = (int) std::lround ((double) synPos * ratio);
         int best = juce::jlimit (0, numIn - frameSize, ideal);
@@ -98,16 +105,19 @@ void timeStretch (const juce::AudioBuffer<float>& in, int numOutSamples,
             }
         }
 
-        for (int i = 0; i < frameSize; ++i)
+        const int len = juce::jmin (frameSize, numOutSamples - synPos);
+        for (int i = 0; i < len; ++i)
+        {
             dst[synPos + i] += src[best + i] * window[(size_t) i];
+            winSum[(size_t) (synPos + i)] += window[(size_t) i];
+        }
 
         previousInputPos = best;
         synPos += hop;
     }
 
-    // Normalise the overlap-add gain (Hann at 50% sums to 1.0 in the middle).
     for (int i = 0; i < numOutSamples; ++i)
-        dst[i] *= 1.0f;
+        dst[i] /= juce::jmax (0.25f, winSum[(size_t) i]);
 }
 
 void applyEdgeFades (juce::AudioBuffer<float>& buffer, double sampleRate, double fadeSeconds)
@@ -153,7 +163,6 @@ void trimSilence (juce::AudioBuffer<float>& buffer, float threshold, double samp
 
     const int pad = (int) (0.002 * sampleRate);
     last = juce::jmin (n - 1, last + pad);
-    // No padding before the first sound: the phrase has to start exactly on the beat.
 
     if (first == 0 && last == n - 1)
         return;
@@ -163,6 +172,66 @@ void trimSilence (juce::AudioBuffer<float>& buffer, float threshold, double samp
         trimmed.copyFrom (ch, 0, buffer, ch, first, trimmed.getNumSamples());
 
     buffer = std::move (trimmed);
+}
+
+void normalizeLoudness (juce::AudioBuffer<float>& mono, float targetRms, float peakCeiling)
+{
+    const int n = mono.getNumSamples();
+    if (n <= 0 || mono.getNumChannels() == 0)
+        return;
+
+    const auto* d = mono.getReadPointer (0);
+    float peak = 0.0f;
+    double activeSumSq = 0.0;
+    int activeCount = 0;
+
+    constexpr float gate = 0.006f;
+    for (int i = 0; i < n; ++i)
+    {
+        const float a = std::abs (d[i]);
+        if (a > peak)
+            peak = a;
+        if (a >= gate)
+        {
+            activeSumSq += (double) d[i] * (double) d[i];
+            ++activeCount;
+        }
+    }
+
+    if (peak < 1.0e-4f)
+        return;
+
+    float gain = peakCeiling / peak;
+    if (activeCount > 64)
+    {
+        const float activeRms = (float) std::sqrt (activeSumSq / (double) activeCount);
+        if (activeRms > 1.0e-4f)
+            gain = juce::jmin (gain, targetRms / activeRms);
+    }
+
+    gain = juce::jlimit (0.1f, 4.5f, gain);
+    mono.applyGain (gain);
+}
+
+std::array<float, 64> buildWaveformPreview (const juce::AudioBuffer<float>& buffer)
+{
+    std::array<float, 64> peaks {};
+    const int n = buffer.getNumSamples();
+    if (n <= 0 || buffer.getNumChannels() == 0)
+        return peaks;
+
+    const auto* d = buffer.getReadPointer (0);
+    for (int b = 0; b < 64; ++b)
+    {
+        const int start = (int) ((juce::int64) b * n / 64);
+        const int end = juce::jmax (start + 1, (int) ((juce::int64) (b + 1) * n / 64));
+        float pk = 0.0f;
+        for (int i = start; i < end && i < n; ++i)
+            pk = juce::jmax (pk, std::abs (d[i]));
+        peaks[(size_t) b] = juce::jlimit (0.0f, 1.0f, pk);
+    }
+
+    return peaks;
 }
 
 void monoToStereo (const juce::AudioBuffer<float>& mono, juce::AudioBuffer<float>& stereo)

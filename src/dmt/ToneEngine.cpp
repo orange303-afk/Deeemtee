@@ -39,10 +39,10 @@ namespace
     }
 }
 
-bool ToneEngine::render (const juce::String& text, int ratePercent,
+bool ToneEngine::render (const juce::String& voiceId, const juce::String& text, int ratePercent,
                          RenderedSpeech& out, juce::String& error)
 {
-    juce::ignoreUnused (error);
+    juce::ignoreUnused (voiceId, error);
 
     const double sr = 44100.0;
     const double rateScale = juce::jlimit (0.5, 2.0, 1.0 + ratePercent / 100.0);

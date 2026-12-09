@@ -11,18 +11,17 @@ float PitchTrack::at (int sampleIndex) const noexcept
     if (f0.empty())
         return 0.0f;
 
-    const double seconds = (double) sampleIndex / sampleRate;
-    const int frame = (int) (seconds / hopSeconds);
-
-    if (frame < 0 || frame >= (int) f0.size())
-        return 0.0f;
+    // Frame `f` spans [f*hop, f*hop + frameLength], so its centre is at
+    // f*hop + frameLength/2 (0.02 s for a 40 ms analysis window).
+    const double seconds = (double) sampleIndex / sampleRate - 0.02;
+    const int frame = juce::jlimit (0, (int) f0.size() - 1, (int) std::lround (seconds / hopSeconds));
 
     return voiced[(size_t) frame] != 0 ? f0[(size_t) frame] : 0.0f;
 }
 
 namespace
 {
-    /** Decimate to ~8 kHz with a short box filter; enough for f0 up to 400 Hz. */
+    /** Decimate to ~8 kHz with a 2-pass triangular low-pass filter to reduce aliasing. */
     std::vector<float> decimate (const juce::AudioBuffer<float>& mono, double sampleRate,
                                  double& rateOut, int& stepOut)
     {
@@ -33,24 +32,27 @@ namespace
         const int n = mono.getNumSamples();
         std::vector<float> out ((size_t) (n / step + 1), 0.0f);
 
-        if (mono.getNumChannels() == 0)
+        if (mono.getNumChannels() == 0 || n <= 0)
             return out;
 
         const auto* src = mono.getReadPointer (0);
+        const int radius = step;
 
         for (size_t i = 0; i < out.size(); ++i)
         {
-            const int start = (int) i * step;
-            float sum = 0.0f;
-            int count = 0;
-
-            for (int k = 0; k < step && start + k < n; ++k)
+            const int centre = (int) i * step;
+            double sum = 0.0;
+            double wsum = 0.0;
+            for (int k = -radius; k <= radius; ++k)
             {
-                sum += src[start + k];
-                ++count;
+                const int idx = centre + k;
+                if (idx < 0 || idx >= n)
+                    continue;
+                const double w = 1.0 - (double) std::abs (k) / (double) (radius + 1);
+                sum += (double) src[idx] * w;
+                wsum += w;
             }
-
-            out[i] = count > 0 ? sum / (float) count : 0.0f;
+            out[i] = wsum > 0.0 ? (float) (sum / wsum) : 0.0f;
         }
 
         return out;
@@ -70,7 +72,7 @@ PitchTrack analysePitch (const juce::AudioBuffer<float>& mono, double sampleRate
     PitchTrack track;
     track.sampleRate = sampleRate;
 
-    if (mono.getNumSamples() < 2048 || sampleRate <= 0.0)
+    if (mono.getNumSamples() < 1024 || sampleRate <= 0.0)
         return track;
 
     double rate = 0.0;
@@ -81,8 +83,8 @@ PitchTrack analysePitch (const juce::AudioBuffer<float>& mono, double sampleRate
     const int hop = juce::jmax (1, (int) std::lround (rate * track.hopSeconds));
     const int frameLength = juce::jmax (hop * 2, (int) std::lround (rate * 0.04));
 
-    const int minLag = juce::jmax (2, (int) std::floor (rate / 400.0));
-    const int maxLag = juce::jmin (frameLength - 1, (int) std::ceil (rate / 60.0));
+    const int minLag = juce::jmax (2, (int) std::floor (rate / 650.0));
+    const int maxLag = juce::jmin (frameLength - 4, (int) std::ceil (rate / 48.0));
 
     if (maxLag <= minLag + 2)
         return track;
@@ -101,6 +103,9 @@ PitchTrack analysePitch (const juce::AudioBuffer<float>& mono, double sampleRate
 
     if (peakEnergy < 1.0e-4f)
         return track;
+
+    std::vector<double> diff ((size_t) (maxLag + 1), 0.0);
+    std::vector<double> cmndf ((size_t) (maxLag + 1), 1.0);
 
     for (int f = 0; f < numFrames; ++f)
     {
@@ -122,66 +127,87 @@ PitchTrack analysePitch (const juce::AudioBuffer<float>& mono, double sampleRate
         if (rms < peakEnergy * 0.02 || energy < 1.0e-9)
             continue;
 
-        // Normalised autocorrelation over the plausible f0 range.
-        std::vector<double> corr ((size_t) (maxLag - minLag + 1), 0.0);
+        // YIN cumulative mean normalized difference function (octave-error resistant).
+        diff[0] = 0.0;
+        cmndf[0] = 1.0;
+        double runningSum = 0.0;
 
-        for (int lag = minLag; lag <= maxLag; ++lag)
+        for (int lag = 1; lag <= maxLag; ++lag)
         {
             double sum = 0.0;
             const int count = frameLength - lag;
             for (int i = 0; i < count; ++i)
-                sum += (frame[i] - mean) * (frame[i + lag] - mean);
-            corr[(size_t) (lag - minLag)] = sum / energy;
-        }
-
-        double best = 0.0;
-        int bestLag = minLag;
-        for (int lag = minLag; lag <= maxLag; ++lag)
-        {
-            const double v = corr[(size_t) (lag - minLag)];
-            if (v > best)
             {
-                best = v;
-                bestLag = lag;
+                const double d = (frame[i] - mean) - (frame[i + lag] - mean);
+                sum += d * d;
             }
+            diff[(size_t) lag] = sum / (double) count;
+            runningSum += diff[(size_t) lag];
+            cmndf[(size_t) lag] = runningSum > 1.0e-12
+                                      ? diff[(size_t) lag] * (double) lag / runningSum
+                                      : 1.0;
         }
 
-        if (best < 0.35)
-            continue;
-
-        // Prefer the first strong peak so we do not lock onto a subharmonic.
-        int chosen = bestLag;
-        for (int lag = minLag + 1; lag < bestLag; ++lag)
+        // First dip below YIN threshold (0.10) avoids subharmonic lock while
+        // rejecting weak H2 dips on voices with strong 2nd harmonic (like BadNews).
+        int chosen = -1;
+        for (int lag = minLag; lag < maxLag; ++lag)
         {
-            const double v = corr[(size_t) (lag - minLag)];
-            if (v > 0.5 * best && v >= corr[(size_t) (lag - 1 - minLag)]
-                && v >= corr[(size_t) (lag + 1 - minLag)])
+            if (cmndf[(size_t) lag] < 0.10)
             {
+                while (lag + 1 < maxLag && cmndf[(size_t) (lag + 1)] < cmndf[(size_t) lag])
+                    ++lag;
                 chosen = lag;
                 break;
             }
         }
 
+        if (chosen < 0)
+        {
+            double bestVal = 1.0;
+            for (int lag = minLag; lag <= maxLag; ++lag)
+            {
+                if (cmndf[(size_t) lag] < bestVal)
+                {
+                    bestVal = cmndf[(size_t) lag];
+                    chosen = lag;
+                }
+            }
+            if (bestVal > 0.35)
+                continue;
+        }
+        else if (cmndf[(size_t) chosen] > 0.06 && chosen * 2 < maxLag)
+        {
+            // Only guard against 2nd-harmonic lock when the first dip is weak (> 0.06);
+            // a clean fundamental dip (< 0.06) must never be dropped an octave to 2*T.
+            int bestDouble = chosen * 2;
+            for (int k = juce::jmax (minLag, chosen * 2 - 2); k <= juce::jmin (maxLag, chosen * 2 + 2); ++k)
+                if (cmndf[(size_t) k] < cmndf[(size_t) bestDouble])
+                    bestDouble = k;
+            if (cmndf[(size_t) bestDouble] < cmndf[(size_t) chosen] * 0.35)
+                chosen = bestDouble;
+        }
+
         double refined = (double) chosen;
         if (chosen > minLag && chosen < maxLag)
         {
-            const double a = corr[(size_t) (chosen - 1 - minLag)];
-            const double b = corr[(size_t) (chosen - minLag)];
-            const double c = corr[(size_t) (chosen + 1 - minLag)];
+            const double a = cmndf[(size_t) (chosen - 1)];
+            const double b = cmndf[(size_t) chosen];
+            const double c = cmndf[(size_t) (chosen + 1)];
             const double denom = a - 2.0 * b + c;
             if (std::abs (denom) > 1.0e-12)
                 refined += 0.5 * (a - c) / denom;
         }
 
         const float hz = (float) (rate / refined);
-        if (hz < 55.0f || hz > 420.0f)
+        if (hz < 46.0f || hz > 660.0f)
             continue;
 
         track.f0[(size_t) f] = hz;
         track.voiced[(size_t) f] = 1;
     }
 
-    // Median smoothing (5 frames) removes single-frame octave jumps.
+    // Median smoothing (5 frames) removes isolated octave jumps.
     std::vector<float> smoothed = track.f0;
     for (int f = 0; f < numFrames; ++f)
     {

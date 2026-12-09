@@ -32,12 +32,13 @@ public:
 
     virtual std::vector<VoiceInfo> listVoices() = 0;
 
-    /** Selects a voice by its engine id. Returns false when it is not available. */
+    /** Selects a default voice by its engine id. */
     virtual bool setVoice (const juce::String& voiceId) = 0;
     virtual juce::String getVoice() const = 0;
 
-    /** ratePercent is -50..+50; mapped by the engine onto its own speaking rate. */
-    virtual bool render (const juce::String& text, int ratePercent,
+    /** Renders `text` with explicit `voiceId` (empty => default voice).
+        `ratePercent` is -50..+50; mapped by the engine onto its own speaking rate. */
+    virtual bool render (const juce::String& voiceId, const juce::String& text, int ratePercent,
                          RenderedSpeech& out, juce::String& error) = 0;
 };
 

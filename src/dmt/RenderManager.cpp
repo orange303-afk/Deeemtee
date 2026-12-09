@@ -1,12 +1,52 @@
 #include "RenderManager.h"
 #include "AudioTools.h"
-#include "PitchTracker.h"
-#include "Psola.h"
 
+#if JUCE_WINDOWS
+ #define WIN32_LEAN_AND_MEAN
+ #include <windows.h>
+ #include <objbase.h>
+#endif
+
+#include <algorithm>
 #include <cmath>
+#include <set>
 
 namespace dmt
 {
+
+namespace
+{
+    bool endsWithLink (const juce::String& t)
+    {
+        const auto s = t.trim();
+        return s.endsWithChar ('-') || s.endsWithChar ('+');
+    }
+
+    bool startsWithLink (const juce::String& t)
+    {
+        const auto s = t.trim();
+        return s.startsWithChar ('-') || s.startsWithChar ('+');
+    }
+
+    juce::String stripLinkMarkers (const juce::String& t)
+    {
+        auto s = t.trim();
+        while (s.startsWithChar ('-') || s.startsWithChar ('+'))
+            s = s.substring (1).trimStart();
+        while (s.endsWithChar ('-') || s.endsWithChar ('+'))
+            s = s.dropLastCharacters (1).trimEnd();
+        return s;
+    }
+
+    juce::String makeL1Key (const juce::String& voiceId, const juce::String& text,
+                            int ratePercent, double sr, bool withWorld)
+    {
+        juce::String k;
+        k << voiceId << '|' << ratePercent << '|' << (int) std::lround (sr)
+          << (withWorld ? "|w|" : "|r|") << text.hashCode64();
+        return k;
+    }
+}
 
 RenderManager::RenderManager (std::unique_ptr<SpeechEngine> engineToOwn)
     : juce::Thread ("dmt-render"), engine (std::move (engineToOwn))
@@ -18,7 +58,9 @@ RenderManager::~RenderManager()
 {
     signalThreadShouldExit();
     wakeUp.signal();
-    stopThread (4000);
+    // Generous join timeout so the worker finishes any in-flight SAPI/WORLD call cleanly
+    // instead of risking TerminateThread() inside COM/heap locks.
+    stopThread (12000);
 
     delete plan.exchange (nullptr);
     for (auto& r : retired)
@@ -32,6 +74,7 @@ void RenderManager::setSampleRate (double newSampleRate)
         if (juce::approximatelyEqual (sampleRate, newSampleRate))
             return;
         sampleRate = newSampleRate;
+        analysisCache.clear();
     }
     prune();
     publish();
@@ -54,8 +97,20 @@ void RenderManager::setMode (SpeechMode newMode)
 {
     {
         const juce::ScopedLock sl (lock);
-        if (mode == newMode) return;
-        mode = newMode;
+        if (settings.mode == newMode) return;
+        settings.mode = newMode;
+    }
+    prune();
+    publish();
+    trigger();
+}
+
+void RenderManager::setEngineMode (SynthEngineMode newEngine)
+{
+    {
+        const juce::ScopedLock sl (lock);
+        if (settings.engineMode == newEngine) return;
+        settings.engineMode = newEngine;
     }
     prune();
     publish();
@@ -66,9 +121,8 @@ void RenderManager::setForcePitch (bool shouldForce)
 {
     {
         const juce::ScopedLock sl (lock);
-        if (forcePitch == shouldForce)
-            return;
-        forcePitch = shouldForce;
+        if (settings.forcePitch == shouldForce) return;
+        settings.forcePitch = shouldForce;
     }
     prune();
     publish();
@@ -79,8 +133,68 @@ void RenderManager::setRatePercent (int percent)
 {
     {
         const juce::ScopedLock sl (lock);
-        if (ratePercent == percent) return;
-        ratePercent = percent;
+        if (settings.ratePercent == percent) return;
+        settings.ratePercent = percent;
+    }
+    prune();
+    publish();
+    trigger();
+}
+
+void RenderManager::setFormantShift (float semitones)
+{
+    {
+        const juce::ScopedLock sl (lock);
+        if (std::abs (settings.formantShift - semitones) < 0.05f) return;
+        settings.formantShift = semitones;
+    }
+    prune();
+    publish();
+    trigger();
+}
+
+void RenderManager::setFormantLink (float linkAmount)
+{
+    {
+        const juce::ScopedLock sl (lock);
+        if (std::abs (settings.formantLink - linkAmount) < 0.01f) return;
+        settings.formantLink = linkAmount;
+    }
+    prune();
+    publish();
+    trigger();
+}
+
+void RenderManager::setVibratoDepth (float cents)
+{
+    {
+        const juce::ScopedLock sl (lock);
+        if (std::abs (settings.vibratoDepth - cents) < 0.2f) return;
+        settings.vibratoDepth = cents;
+    }
+    prune();
+    publish();
+    trigger();
+}
+
+void RenderManager::setRobotize (float amount)
+{
+    {
+        const juce::ScopedLock sl (lock);
+        if (std::abs (settings.robotize - amount) < 0.01f) return;
+        settings.robotize = amount;
+    }
+    prune();
+    publish();
+    trigger();
+}
+
+void RenderManager::setLegatoGlide (bool enabled)
+{
+    {
+        const juce::ScopedLock sl (lock);
+        if (settings.legatoGlide == enabled) return;
+        settings.legatoGlide = enabled;
     }
     prune();
     publish();
@@ -123,17 +237,20 @@ void RenderManager::trigger()
 
 void RenderManager::collectGarbage()
 {
-    const auto now = juce::Time::getMillisecondCounter();
     const auto currentBlock = blocks.load (std::memory_order_acquire);
+    const auto activeMinGen = minActiveGen.load (std::memory_order_acquire);
 
     std::vector<Retired> toFree;
     {
         const juce::ScopedLock sl (retiredLock);
         for (auto it = retired.begin(); it != retired.end();)
         {
-            const bool blockSafe = currentBlock - it->atBlock >= 2;
-            const bool timeSafe = now - it->atTime > 5000;
-            if (blockSafe || timeSafe)
+            // Safe to free ONLY once the audio thread has completed >= 2 blocks
+            // AND no active voice still references this plan's generation.
+            const bool audioAdvanced = currentBlock - it->atBlock >= 2;
+            const bool notReferencedByVoices = (activeMinGen == 0 || it->generation < activeMinGen);
+
+            if (audioAdvanced && notReferencedByVoices)
             {
                 toFree.push_back (*it);
                 it = retired.erase (it);
@@ -149,179 +266,346 @@ void RenderManager::collectGarbage()
         delete r.plan;
 }
 
-juce::String RenderManager::makeKey (const PhraseNote& note) const
+std::vector<RenderManager::ResolvedNoteJob> RenderManager::resolvePartJobs (
+    const PartSnapshot& snapshot,
+    const RenderSettings& s,
+    const juce::String& globalVoice,
+    double sr, double bpm) const
 {
-    const double semis = noteToSemitones (note.midiNote);
+    // Sort indices chronologically so we can detect hyphen-linked syllable chains
+    // and legato pitch glides cleanly.
+    std::vector<size_t> order (snapshot.notes.size());
+    for (size_t i = 0; i < order.size(); ++i)
+        order[i] = i;
+
+    std::sort (order.begin(), order.end(), [&] (size_t a, size_t b)
+    {
+        const auto& na = snapshot.notes[a];
+        const auto& nb = snapshot.notes[b];
+        if (std::abs (na.startBeat - nb.startBeat) > 1.0e-6)
+            return na.startBeat < nb.startBeat;
+        return na.id < nb.id;
+    });
+
+    std::vector<ResolvedNoteJob> jobs (snapshot.notes.size());
+
+    for (size_t idx = 0; idx < order.size(); ++idx)
+    {
+        const auto& n = snapshot.notes[order[idx]];
+        auto& job = jobs[order[idx]];
+        job.note = n;
+        job.effectiveVoice = n.voiceId.isNotEmpty() ? n.voiceId : globalVoice;
+        job.speakText = stripLinkMarkers (n.text);
+        job.sliceStart = 0.0;
+        job.sliceEnd = 1.0;
+        job.chainIndex = 0;
+        job.chainCount = 1;
+        job.glideFromMidi = -1;
+    }
+
+    // Detect hyphen-linked syllable chains: e.g. "di-" -> "vi-" -> "ne" or "di" -> "-vi" -> "-ne"
+    // Consecutive notes with the same voice and small gap (<= 0.5 beats) linked by '-' or '+'
+    // get rendered as ONE joined word/phrase ("divine") and cleanly segmented across the notes.
+    size_t i = 0;
+    while (i < order.size())
+    {
+        const auto& firstNote = snapshot.notes[order[i]];
+        if (firstNote.text.trim().isEmpty())
+        {
+            ++i;
+            continue;
+        }
+
+        std::vector<size_t> chain;
+        chain.push_back (order[i]);
+
+        size_t j = i + 1;
+        while (j < order.size())
+        {
+            const auto& prev = snapshot.notes[chain.back()];
+            const auto& curr = snapshot.notes[order[j]];
+
+            if (curr.text.trim().isEmpty())
+                break;
+
+            const auto prevVoice = prev.voiceId.isNotEmpty() ? prev.voiceId : globalVoice;
+            const auto currVoice = curr.voiceId.isNotEmpty() ? curr.voiceId : globalVoice;
+            const double gap = curr.startBeat - prev.endBeat();
+            const bool linked = (endsWithLink (prev.text) || startsWithLink (curr.text));
+
+            if (linked && prevVoice == currVoice && gap >= -0.05 && gap <= 0.5)
+            {
+                chain.push_back (order[j]);
+                ++j;
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        if (chain.size() > 1)
+        {
+            juce::String joined;
+            for (size_t k = 0; k < chain.size(); ++k)
+                joined += stripLinkMarkers (snapshot.notes[chain[k]].text);
+
+            const int count = (int) chain.size();
+            for (int k = 0; k < count; ++k)
+            {
+                auto& job = jobs[chain[(size_t) k]];
+                job.speakText = joined;
+                job.chainIndex = k;
+                job.chainCount = count;
+                if (k > 0 && s.legatoGlide)
+                    job.glideFromMidi = snapshot.notes[chain[(size_t) (k - 1)]].midiNote;
+            }
+        }
+        else if (i > 0 && s.legatoGlide)
+        {
+            const auto& prev = snapshot.notes[order[i - 1]];
+            const auto& curr = snapshot.notes[order[i]];
+            const double gap = curr.startBeat - prev.endBeat();
+            if (prev.text.trim().isNotEmpty() && gap >= -0.05 && gap <= 0.08
+                && prev.midiNote != curr.midiNote)
+            {
+                jobs[order[i]].glideFromMidi = prev.midiNote;
+            }
+        }
+
+        i = (chain.size() > 1) ? j : (i + 1);
+    }
+
+    for (auto& job : jobs)
+        job.cacheKey = makeContentKey (job, s, sr, bpm);
+
+    return jobs;
+}
+
+juce::String RenderManager::makeContentKey (const ResolvedNoteJob& job,
+                                            const RenderSettings& s,
+                                            double sr, double bpm) const
+{
+    // Content-only key (NO note.id!): duplicated or repeated notes share cached clips!
     juce::String key;
-    key << note.id << '|' << voice << '|' << ratePercent << '|' << juce::String (semis, 3)
-        << (forcePitch ? "|p" : "|n");
+    key << job.effectiveVoice
+        << '|' << (int) s.engineMode
+        << '|' << (int) s.mode
+        << '|' << (s.forcePitch ? 'p' : 'n')
+        << '|' << s.ratePercent
+        << '|' << job.note.midiNote
+        << '|' << job.glideFromMidi
+        << '|' << juce::String (s.formantShift, 1)
+        << '|' << juce::String (s.formantLink, 2)
+        << '|' << juce::String (s.vibratoDepth, 1)
+        << '|' << juce::String (s.robotize, 2)
+        << '|' << job.chainIndex << '/' << job.chainCount;
 
-    if (mode == SpeechMode::fit)
-        key << "|f" << juce::String (note.lengthBeats * 60.0 / juce::jmax (20.0, tempo), 4);
+    if (s.mode == SpeechMode::fit || s.mode == SpeechMode::chop)
+    {
+        const double durSec = job.note.lengthBeats * 60.0 / juce::jmax (20.0, bpm);
+        key << "|d" << juce::String (durSec, 3);
+    }
 
-    key << '|' << (int) sampleRate << '|' << note.text.hashCode64();
+    key << '|' << (int) std::lround (sr)
+        << '|' << job.speakText.hashCode64();
     return key;
 }
 
-std::shared_ptr<const Clip> RenderManager::build (const PhraseNote& note, juce::String& error)
+std::shared_ptr<const AnalyzedSpeech> RenderManager::getOrAnalyse (
+    const juce::String& voiceId,
+    const juce::String& text,
+    int sapiRatePercent,
+    double targetSr,
+    bool needWorld,
+    juce::String& error)
 {
-    juce::String localError;
-    double sr = 44100.0;
-    SpeechMode m = SpeechMode::speech;
-    double bpm = 120.0;
-    int userRate = 0;
-
+    const juce::String l1Key = makeL1Key (voiceId, text, sapiRatePercent, targetSr, needWorld);
     {
         const juce::ScopedLock sl (lock);
-        sr = sampleRate;
-        m = mode;
-        bpm = tempo;
-        userRate = ratePercent;
+        auto it = analysisCache.find (l1Key);
+        if (it != analysisCache.end())
+            return it->second;
     }
 
-    auto renderSpeech = [&] (int rateToUse, RenderedSpeech& out) -> bool
-    {
-        juce::String err;
-        if (! engine->render (note.text, rateToUse, out, err))
-        {
-            localError = err.isNotEmpty() ? err : juce::String ("Render failed");
-            return false;
-        }
-
-        if (out.buffer.getNumSamples() < 8)
-        {
-            localError = "Voice returned an empty phrase";
-            return false;
-        }
-
-        // Voices pad their output with silence; trim it before pitch and duration
-        // processing so the phrase really starts and ends where it is spoken.
-        audio::trimSilence (out.buffer, 0.002f, out.sampleRate);
-        return true;
-    };
-
     RenderedSpeech speech;
-    if (! renderSpeech (userRate, speech))
+    juce::String err;
+    if (threadShouldExit())
+        return {};
+
+    if (! engine->render (voiceId, text, sapiRatePercent, speech, err))
     {
-        error = localError;
+        error = err.isNotEmpty() ? err : juce::String ("Render failed");
         return {};
     }
 
-    const int fitTarget = m == SpeechMode::fit
-        ? juce::jmax (16, (int) std::llround (note.lengthBeats * 60.0 / juce::jmax (20.0, bpm) * sr))
-        : 0;
+    if (threadShouldExit())
+        return {};
 
-    // Long notes sound much better when the voice itself speaks slower instead of
-    // being stretched afterwards: pick the nearest SAPI rate, then only fine-tune.
-    if (fitTarget > 0)
+    if (speech.buffer.getNumSamples() < 8)
     {
-        const double naturalSeconds = (double) speech.buffer.getNumSamples() / speech.sampleRate;
-        const double targetSeconds = (double) fitTarget / sr;
-        const double needed = targetSeconds / juce::jmax (0.05, naturalSeconds);
-
-        if (needed > 1.25 || needed < 0.75)
-        {
-            // SAPI rate is coarse: one step is roughly a 1.25x length change.
-            // Positive steps mean "speak slower", which our percent parameter
-            // expresses as a negative offset. Very short notes are clipped rather
-            // than squeezed, so they only get a mild rate nudge.
-            const int limit = needed < 0.7 ? 2 : 8;
-            const int slowerSteps = juce::jlimit (-limit, limit,
-                                                  (int) std::lround (std::log (needed) / std::log (1.25)));
-            const int adjusted = juce::jlimit (-50, 50, userRate - slowerSteps * 5);
-
-            if (adjusted != userRate)
-            {
-                RenderedSpeech slower;
-                if (renderSpeech (adjusted, slower))
-                    speech = std::move (slower);
-            }
-        }
+        error = "Voice returned an empty phrase";
+        return {};
     }
 
-    bool force = false;
-    {
-        const juce::ScopedLock sl (lock);
-        force = forcePitch;
-    }
-
-    const double pitchRatio = std::pow (2.0, noteToSemitones (note.midiNote) / 12.0);
-    const double speed = (force ? 1.0 : pitchRatio) * (speech.sampleRate / sr);
-    const int resampledLength = juce::jmax (1, (int) std::llround ((double) speech.buffer.getNumSamples() / speed));
-
-    juce::AudioBuffer<float> shifted;
-    audio::resample (speech.buffer, speed, shifted, resampledLength);
-
-    // A very short note should play the start of the phrase, not squeeze all of
-    // it into a burst - compressing more than ~1.4x turns into a machine-gun.
-    juce::AudioBuffer<float> clipped;
-    const juce::AudioBuffer<float>* source = &shifted;
-
-    if (fitTarget > 0 && shifted.getNumSamples() > fitTarget)
-    {
-        const double needed = (double) fitTarget / (double) shifted.getNumSamples();
-
-        if (needed < 0.7)
-        {
-            clipped.makeCopyOf (shifted);
-            clipped.setSize (1, juce::jmax (64, fitTarget), true, true, true);
-
-            // Fade the cut so the chop does not click.
-            const int fade = juce::jmin (clipped.getNumSamples() / 2, (int) (0.006 * sr));
-            auto* d = clipped.getWritePointer (0);
-            for (int i = 0; i < fade; ++i)
-                d[clipped.getNumSamples() - 1 - i] *= (float) i / (float) fade;
-
-            source = &clipped;
-        }
-    }
-
-    // Duration first, pitch second: PSOLA sets both, so in Force note mode it
-    // replaces the separate time stretcher entirely.
-    juce::AudioBuffer<float> finalMono;
-
-    if (force)
-    {
-        const auto track = analysePitch (*source, sr);
-        if (track.medianF0 > 0.0f)
-        {
-            const int targetLength = fitTarget > 0 ? fitTarget : source->getNumSamples();
-
-            const double targetHz = 440.0 * std::pow (2.0, (note.midiNote - 69) / 12.0);
-            retuneToPitch (*source, track, targetHz, targetLength, sr, finalMono);
-        }
-    }
-
-    if (finalMono.getNumSamples() == 0)
-    {
-        if (m == SpeechMode::fit)
-        {
-            audio::timeStretch (*source, juce::jmax (16, fitTarget), finalMono);
-        }
-        else
-        {
-            finalMono.makeCopyOf (*source);
-        }
-    }
-
-    auto clip = std::make_shared<Clip>();
-
-    // Voices differ wildly in level (Cellos vs Bad News); give every phrase the
-    // same peak so the mix and the note velocity behave predictably.
-    if (const float peak = finalMono.getMagnitude (0, 0, finalMono.getNumSamples()); peak > 1.0e-4f)
-        finalMono.applyGain (juce::jmin (4.0f, 0.55f / peak));
-
-    audio::monoToStereo (finalMono, clip->buffer);
-
-    if (clip->buffer.getNumSamples() < 8)
+    // Trim silence BEFORE resampling and analysis.
+    audio::trimSilence (speech.buffer, 0.002f, speech.sampleRate);
+    if (speech.buffer.getNumSamples() < 8)
     {
         error = "Voice produced silence";
         return {};
     }
-    audio::applyEdgeFades (clip->buffer, sr, 0.002);
-    clip->sampleRate = sr;
 
-    // Keep a hard ceiling so a stray long phrase cannot eat the session.
+    juce::AudioBuffer<float> atTargetSr;
+    if (std::abs (speech.sampleRate - targetSr) > 1.0)
+    {
+        const double ratio = speech.sampleRate / targetSr;
+        const int outLen = juce::jmax (16, (int) std::llround ((double) speech.buffer.getNumSamples() / ratio));
+        audio::resample (speech.buffer, ratio, atTargetSr, outLen);
+    }
+    else
+    {
+        atTargetSr = std::move (speech.buffer);
+    }
+
+    if (threadShouldExit())
+        return {};
+
+    auto analyzed = analyseSpeech (atTargetSr, targetSr, needWorld);
+
+    {
+        const juce::ScopedLock sl (lock);
+        if (analysisCache.size() > 192)
+            analysisCache.erase (analysisCache.begin());
+        analysisCache[l1Key] = analyzed;
+    }
+
+    return analyzed;
+}
+
+std::shared_ptr<const Clip> RenderManager::buildJob (const ResolvedNoteJob& job, juce::String& error)
+{
+    if (job.speakText.trim().isEmpty())
+    {
+        error = "Empty phrase";
+        return {};
+    }
+
+    double sr = 44100.0;
+    double bpm = 120.0;
+    RenderSettings s;
+    {
+        const juce::ScopedLock sl (lock);
+        sr = sampleRate;
+        bpm = tempo;
+        s = settings;
+    }
+
+    const bool needWorld = (s.engineMode == SynthEngineMode::vocalWorld)
+        || (s.engineMode == SynthEngineMode::autoEngine && ! isPolyphonicVoiceName (job.effectiveVoice));
+
+    // Step 1: fetch or render at user's speaking rate (cached in L1).
+    auto speech = getOrAnalyse (job.effectiveVoice, job.speakText, s.ratePercent, sr, needWorld, error);
+    if (speech == nullptr)
+        return {};
+
+    const double targetSeconds = (s.mode == SpeechMode::fit || s.mode == SpeechMode::chop)
+        ? (job.note.lengthBeats * 60.0 / juce::jmax (20.0, bpm))
+        : 0.0;
+
+    // For single (non-chained) Fit notes that are much longer than the natural speech,
+    // ask SAPI to speak slower first so WORLD/Stretch has less stretching to do.
+    if (s.mode == SpeechMode::fit && job.chainCount == 1 && targetSeconds > 0.05)
+    {
+        const double naturalSeconds = (double) speech->rawMono.getNumSamples() / speech->sampleRate;
+        const double needed = targetSeconds / juce::jmax (0.05, naturalSeconds);
+
+        if (needed > 1.45 || needed < 0.65)
+        {
+            const int limit = needed < 0.65 ? 3 : 7;
+            const int slowerSteps = juce::jlimit (-limit, limit,
+                (int) std::lround (std::log (needed) / std::log (1.28)));
+            const int adjustedRate = juce::jlimit (-50, 50, s.ratePercent - slowerSteps * 5);
+
+            if (adjustedRate != s.ratePercent)
+            {
+                juce::String dummyErr;
+                if (auto alt = getOrAnalyse (job.effectiveVoice, job.speakText, adjustedRate, sr, needWorld, dummyErr))
+                    speech = std::move (alt);
+            }
+        }
+    }
+
+    // Step 2: resolve syllable slice bounds for hyphen-linked chains.
+    double sliceStart = 0.0;
+    double sliceEnd = 1.0;
+    if (job.chainCount > 1)
+    {
+        const auto bounds = findSyllableBoundaries (*speech, job.chainCount);
+        if (job.chainIndex >= 0 && job.chainIndex + 1 < (int) bounds.size())
+        {
+            sliceStart = bounds[(size_t) job.chainIndex];
+            sliceEnd = bounds[(size_t) (job.chainIndex + 1)];
+        }
+    }
+
+    // Step 3: synthesize pitched & time-mapped audio.
+    SynthParams sp;
+    sp.engineMode = s.engineMode;
+    sp.speechMode = s.mode;
+    sp.forcePitch = s.forcePitch;
+    sp.midiNote = job.note.midiNote;
+    sp.glideFromMidiNote = job.glideFromMidi;
+    sp.glideSeconds = 0.07;
+    sp.targetDurationSeconds = targetSeconds;
+    sp.formantShiftSemitones = (double) s.formantShift;
+    sp.formantLink = (double) s.formantLink;
+    sp.vibratoDepthCents = (double) s.vibratoDepth;
+    sp.robotize = (double) s.robotize;
+    sp.sliceStart = sliceStart;
+    sp.sliceEnd = sliceEnd;
+    sp.voiceNameHint = job.effectiveVoice;
+
+    juce::AudioBuffer<float> finalMono;
+    synthesizeVocal (*speech, sp, finalMono);
+
+    if (finalMono.getNumSamples() < 8)
+    {
+        error = "Synthesis produced silence";
+        return {};
+    }
+
+    // Active-RMS loudness normalization with peak ceiling.
+    audio::normalizeLoudness (finalMono, 0.19f, 0.68f);
+
+    // WORLD synthesis can introduce a tiny quiet unvoiced lead-in on breathy starts
+    // (like "h"); trim leading silence so every phrase attacks tightly on the beat.
+    if (s.mode == SpeechMode::speech)
+    {
+        audio::trimSilence (finalMono, 0.002f, sr);
+    }
+    else
+    {
+        const auto* d = finalMono.getReadPointer (0);
+        const int n = finalMono.getNumSamples();
+        int first = 0;
+        while (first < n && std::abs (d[first]) < 0.002f)
+            ++first;
+        if (first > 16 && first < n / 2)
+        {
+            juce::AudioBuffer<float> shifted (1, n);
+            shifted.clear();
+            shifted.copyFrom (0, 0, finalMono, 0, first, n - first);
+            finalMono = std::move (shifted);
+        }
+    }
+
+    auto clip = std::make_shared<Clip>();
+    audio::monoToStereo (finalMono, clip->buffer);
+    audio::applyEdgeFades (clip->buffer, sr, 0.003);
+    clip->sampleRate = sr;
+    clip->waveform = audio::buildWaveformPreview (finalMono);
+
     const int maxSamples = (int) (30.0 * sr);
     if (clip->buffer.getNumSamples() > maxSamples)
         clip->buffer.setSize (2, maxSamples, true, true, true);
@@ -332,28 +616,44 @@ std::shared_ptr<const Clip> RenderManager::build (const PhraseNote& note, juce::
 
 void RenderManager::run()
 {
+#if JUCE_WINDOWS
+    // Initialize MTA COM once for the lifetime of this worker thread instead of
+    // spinning COM apartment teardown up/down on every phrase render.
+    const HRESULT comHr = CoInitializeEx (nullptr, COINIT_MULTITHREADED);
+    const bool comOwned = SUCCEEDED (comHr);
+#endif
+
     while (! threadShouldExit())
     {
-        wakeUp.wait (80);
+        wakeUp.wait (60);
         if (threadShouldExit())
             break;
 
-        PartPtr currentPart;
-        std::vector<PhraseNote> todo;
-
+        std::vector<ResolvedNoteJob> todo;
         {
             const juce::ScopedLock sl (lock);
-            currentPart = part;
-            if (currentPart == nullptr)
+            if (part == nullptr)
                 continue;
 
-            for (auto& n : currentPart->notes)
+            const auto jobs = resolvePartJobs (*part, settings, voice, sampleRate, tempo);
+            std::set<juce::String> queuedKeys;
+
+            for (const auto& j : jobs)
             {
-                if (n.text.trim().isEmpty())
+                if (j.speakText.trim().isEmpty())
                     continue;
-                if (clips.find (makeKey (n)) == clips.end())
-                    todo.push_back (n);
+                if (clips.find (j.cacheKey) == clips.end() && queuedKeys.insert (j.cacheKey).second)
+                    todo.push_back (j);
             }
+
+            // Render the currently dragged/auditioned note FIRST for instant pitch feedback.
+            const auto prioId = priorityNoteId.load (std::memory_order_acquire);
+            if (prioId != 0 && todo.size() > 1)
+            {
+                std::stable_partition (todo.begin(), todo.end(),
+                                       [prioId] (const ResolvedNoteJob& j) { return j.note.id == prioId; });
+            }
+
             pending.store ((int) todo.size());
         }
 
@@ -365,16 +665,35 @@ void RenderManager::run()
 
         busy.store (true);
 
-        for (auto& note : todo)
+        for (const auto& job : todo)
         {
             if (threadShouldExit())
                 break;
 
-            juce::String key;
+            // If user dragged the priority note to a new pitch, restart queue immediately
+            // so we don't waste time finishing stale intermediate pitches.
+            const auto prioId = priorityNoteId.load (std::memory_order_acquire);
+            if (prioId != 0 && job.note.id != prioId)
+            {
+                bool prioNeedsWork = false;
+                {
+                    const juce::ScopedLock sl (lock);
+                    if (part != nullptr)
+                    {
+                        const auto curJobs = resolvePartJobs (*part, settings, voice, sampleRate, tempo);
+                        for (const auto& cj : curJobs)
+                            if (cj.note.id == prioId && cj.speakText.trim().isNotEmpty()
+                                && clips.find (cj.cacheKey) == clips.end())
+                                prioNeedsWork = true;
+                    }
+                }
+                if (prioNeedsWork)
+                    break;
+            }
+
             {
                 const juce::ScopedLock sl (lock);
-                key = makeKey (note);
-                if (clips.find (key) != clips.end())
+                if (clips.find (job.cacheKey) != clips.end())
                 {
                     pending.fetch_sub (1);
                     continue;
@@ -382,12 +701,12 @@ void RenderManager::run()
             }
 
             juce::String error;
-            auto clip = build (note, error);
+            auto clip = buildJob (job, error);
 
             {
                 const juce::ScopedLock sl (lock);
                 if (clip != nullptr)
-                    clips[key] = clip;
+                    clips[job.cacheKey] = clip;
                 else if (error.isNotEmpty())
                     lastError = error;
             }
@@ -397,39 +716,57 @@ void RenderManager::run()
         }
 
         busy.store (false);
-        publish();
+        if (! threadShouldExit())
+            publish();
     }
+
+#if JUCE_WINDOWS
+    if (comOwned)
+        CoUninitialize();
+#endif
 }
 
 void RenderManager::publish()
 {
     PartPtr currentPart;
+    RenderSettings s;
+    juce::String globalVoice;
+    double sr = 44100.0, bpm = 120.0;
+
     {
         const juce::ScopedLock sl (lock);
         currentPart = part;
+        s = settings;
+        globalVoice = voice;
+        sr = sampleRate;
+        bpm = tempo;
     }
 
     if (currentPart == nullptr)
         return;
 
+    const auto jobs = resolvePartJobs (*currentPart, s, globalVoice, sr, bpm);
+
     auto* next = new PlaybackPlan();
-    next->notes.reserve (currentPart->notes.size());
+    next->notes.reserve (jobs.size());
 
     {
         const juce::ScopedLock sl (lock);
-        for (auto& n : currentPart->notes)
+        next->generation = nextGeneration++;
+
+        for (const auto& j : jobs)
         {
             PlanNote pn;
-            pn.id = n.id;
-            pn.startBeat = n.startBeat;
-            pn.lengthBeats = n.lengthBeats;
-            pn.midiNote = n.midiNote;
-            pn.velocity = n.velocity;
-            pn.hasText = n.text.trim().isNotEmpty();
+            pn.id = j.note.id;
+            pn.startBeat = j.note.startBeat;
+            pn.lengthBeats = j.note.lengthBeats;
+            pn.midiNote = j.note.midiNote;
+            pn.velocity = j.note.velocity;
+            pn.hasText = j.speakText.trim().isNotEmpty();
 
-            if (n.text.trim().isNotEmpty())
+            if (pn.hasText)
             {
-                auto it = clips.find (makeKey (n));
+                auto it = clips.find (j.cacheKey);
                 if (it != clips.end())
                     pn.clip = it->second;
             }
@@ -443,8 +780,7 @@ void RenderManager::publish()
     if (old != nullptr)
     {
         const juce::ScopedLock sl (retiredLock);
-        retired.push_back ({ old, blocks.load (std::memory_order_acquire),
-                             juce::Time::getMillisecondCounter() });
+        retired.push_back ({ old, old->generation, blocks.load (std::memory_order_acquire) });
     }
 }
 
@@ -457,38 +793,117 @@ void RenderManager::prune()
         return;
     }
 
-    std::vector<juce::String> keep;
-    keep.reserve (part->notes.size());
-    for (auto& n : part->notes)
-        if (n.text.trim().isNotEmpty())
-            keep.push_back (makeKey (n));
+    // Keep recently synthesized clips cached (up to 256 entries) so dragging a note
+    // back and forth across pitches replays cached pitches with 0 ms latency!
+    constexpr size_t kMaxCachedClips = 256;
+    if (clips.size() <= kMaxCachedClips)
+        return;
 
-    for (auto it = clips.begin(); it != clips.end();)
+    const auto jobs = resolvePartJobs (*part, settings, voice, sampleRate, tempo);
+    std::set<juce::String> keep;
+    for (const auto& j : jobs)
+        if (j.speakText.trim().isNotEmpty())
+            keep.insert (j.cacheKey);
+
+    for (auto it = clips.begin(); it != clips.end() && clips.size() > kMaxCachedClips;)
     {
-        if (std::find (keep.begin(), keep.end(), it->first) == keep.end())
+        if (keep.count (it->first) == 0)
             it = clips.erase (it);
         else
             ++it;
     }
 }
 
-std::shared_ptr<const Clip> RenderManager::renderNow (const PhraseNote& note)
+std::map<juce::String, std::shared_ptr<const Clip>> RenderManager::snapshotCachedClips() const
 {
-    juce::String key, error;
+    const juce::ScopedLock sl (lock);
+    std::map<juce::String, std::shared_ptr<const Clip>> active;
+    if (part == nullptr)
+        return active;
+
+    // Only serialize clips actually used by the current part (not drag-history cache).
+    const auto jobs = resolvePartJobs (*part, settings, voice, sampleRate, tempo);
+    for (const auto& j : jobs)
+    {
+        if (j.speakText.trim().isEmpty())
+            continue;
+        auto it = clips.find (j.cacheKey);
+        if (it != clips.end() && it->second != nullptr)
+            active[j.cacheKey] = it->second;
+    }
+    return active;
+}
+
+void RenderManager::injectCachedClips (const std::map<juce::String, std::shared_ptr<const Clip>>& injected)
+{
     {
         const juce::ScopedLock sl (lock);
-        key = makeKey (note);
-        auto it = clips.find (key);
+        for (const auto& kv : injected)
+            if (kv.second != nullptr)
+                clips[kv.first] = kv.second;
+    }
+    publish();
+}
+
+juce::String RenderManager::getCacheKeyForNote (juce::int64 noteId) const
+{
+    const juce::ScopedLock sl (lock);
+    if (part == nullptr)
+        return {};
+
+    const auto jobs = resolvePartJobs (*part, settings, voice, sampleRate, tempo);
+    for (const auto& j : jobs)
+        if (j.note.id == noteId)
+            return j.cacheKey;
+    return {};
+}
+
+std::shared_ptr<const Clip> RenderManager::renderNow (const PhraseNote& note)
+{
+    ResolvedNoteJob job;
+    {
+        const juce::ScopedLock sl (lock);
+        if (part != nullptr)
+        {
+            const auto jobs = resolvePartJobs (*part, settings, voice, sampleRate, tempo);
+            bool matched = false;
+            for (const auto& j : jobs)
+            {
+                if (j.note.id == note.id && j.note.sameContent (note))
+                {
+                    job = j;
+                    matched = true;
+                    break;
+                }
+            }
+            if (! matched)
+            {
+                job.note = note;
+                job.effectiveVoice = note.voiceId.isNotEmpty() ? note.voiceId : voice;
+                job.speakText = stripLinkMarkers (note.text);
+                job.cacheKey = makeContentKey (job, settings, sampleRate, tempo);
+            }
+        }
+        else
+        {
+            job.note = note;
+            job.effectiveVoice = note.voiceId.isNotEmpty() ? note.voiceId : voice;
+            job.speakText = stripLinkMarkers (note.text);
+            job.cacheKey = makeContentKey (job, settings, sampleRate, tempo);
+        }
+
+        auto it = clips.find (job.cacheKey);
         if (it != clips.end())
             return it->second;
     }
 
-    auto clip = build (note, error);
+    juce::String error;
+    auto clip = buildJob (job, error);
 
     {
         const juce::ScopedLock sl (lock);
         if (clip != nullptr)
-            clips[key] = clip;
+            clips[job.cacheKey] = clip;
         else if (error.isNotEmpty())
             lastError = error;
     }
@@ -499,18 +914,46 @@ std::shared_ptr<const Clip> RenderManager::renderNow (const PhraseNote& note)
 
 void RenderManager::ensureAllRendered()
 {
-    PartPtr currentPart;
+    std::vector<ResolvedNoteJob> jobs;
     {
         const juce::ScopedLock sl (lock);
-        currentPart = part;
+        if (part == nullptr)
+            return;
+        jobs = resolvePartJobs (*part, settings, voice, sampleRate, tempo);
     }
 
-    if (currentPart == nullptr)
-        return;
+    bool anyRendered = false;
+    for (const auto& j : jobs)
+    {
+        if (j.speakText.trim().isEmpty())
+            continue;
 
-    for (auto& n : currentPart->notes)
-        if (n.text.trim().isNotEmpty())
-            renderNow (n);
+        bool alreadyCached = false;
+        {
+            const juce::ScopedLock sl (lock);
+            alreadyCached = (clips.find (j.cacheKey) != clips.end());
+        }
+        if (alreadyCached)
+            continue;
+
+        juce::String error;
+        auto clip = buildJob (j, error);
+        {
+            const juce::ScopedLock sl (lock);
+            if (clip != nullptr)
+            {
+                clips[j.cacheKey] = clip;
+                anyRendered = true;
+            }
+            else if (error.isNotEmpty())
+            {
+                lastError = error;
+            }
+        }
+    }
+
+    if (anyRendered)
+        publish();
 }
 
 } // namespace dmt
